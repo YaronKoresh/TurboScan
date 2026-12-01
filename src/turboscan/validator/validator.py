@@ -8,6 +8,9 @@ from turboscan.registry.registry import HyperRegistry
 from turboscan.resolver.resolver import HyperResolver
 
 PYTHON_BUILTINS = frozenset(dir(builtins))
+MODULE_ATTRIBUTES = frozenset(
+    {"__file__", "__cached__", "__builtins__", "__annotations__"}
+)
 
 
 class HyperValidator(ast.NodeVisitor):
@@ -68,7 +71,9 @@ class HyperValidator(ast.NodeVisitor):
         return None
 
     def _is_name_defined(self, name: str) -> bool:
-        if name in PYTHON_BUILTINS:
+        if name in PYTHON_BUILTINS or name in MODULE_ATTRIBUTES:
+            return True
+        if self.is_init_file and name == "__path__":
             return True
         if name in self.imports_map:
             return True

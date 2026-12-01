@@ -1,14 +1,47 @@
 """Automatic Numba JIT decorator injection for math-heavy functions."""
 
 import ast
+import functools
 import threading
 
 try:
-    from numba import jit, njit, prange, vectorize
+    from numba import jit, njit, prange, types, vectorize
+    from numba.core.errors import NumbaError
+    from numba.extending import typeof_impl
 
     NUMBA_AVAIL = True
 except ImportError:
     NUMBA_AVAIL = False
+
+
+class SafeJitFunction:
+    def __init__(self, func, options) -> None:
+        self.py_func = func
+        self.dispatcher = njit(**options)(func)
+        self.fallback = False
+        functools.update_wrapper(self, func)
+
+    def __call__(self, *args, **kwargs):
+        if not self.fallback:
+            try:
+                return self.dispatcher(*args, **kwargs)
+            except NumbaError:
+                self.fallback = True
+        return self.py_func(*args, **kwargs)
+
+
+def safe_njit(**options):
+    def decorator(func):
+        return SafeJitFunction(func, options)
+
+    return decorator
+
+
+if NUMBA_AVAIL:
+
+    @typeof_impl.register(SafeJitFunction)
+    def _typeof_safe_jit(val, c):
+        return types.Dispatcher(val.dispatcher)
 
 
 class JITInjector:
@@ -295,6 +328,7 @@ class JITInjector:
                 dec_name = dec.func.id
             if dec_name in (
                 "njit",
+                "_hyper_njit",
                 "jit",
                 "vectorize",
                 "guvectorize",
@@ -304,7 +338,7 @@ class JITInjector:
         if self._is_numba_compatible(node) and (
             self._has_loops(node) or self._is_math_heavy(node)
         ):
-            njit_decorator = ast.Name(id="njit", ctx=ast.Load())
+            njit_decorator = ast.Name(id="_hyper_njit", ctx=ast.Load())
             use_parallel = not self._has_loop_conditional_assigns(node)
             njit_call = ast.Call(
                 func=njit_decorator,

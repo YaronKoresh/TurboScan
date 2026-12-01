@@ -727,3 +727,175 @@ def process():
         tree = transform_code(code, p)
         compiled = compile(tree, filename="<test>", mode="exec")
         assert compiled is not None
+
+
+class SequentialBoost:
+    @staticmethod
+    def run(func, data, quiet=False, backend="auto"):
+        return [func(item) for item in list(data)]
+
+
+def run_transformed(code: str) -> dict:
+    tree = transform_code(code)
+    namespace = {"HyperBoost": SequentialBoost}
+    exec(compile(tree, filename="<test>", mode="exec"), namespace)
+    return namespace
+
+
+def count_parallel_loops(code: str) -> int:
+    p = HyperAutoParallelizer()
+    transform_code(code, p)
+    return p.loop_counter
+
+
+class TestSemanticsPreserved:
+    def test_skip_append_to_outer_list(self) -> None:
+        code = """
+results = []
+for i in range(5):
+    results.append(i)
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_outer_subscript_aug_assign(self) -> None:
+        code = """
+counter = {"n": 0}
+for i in range(5):
+    counter["n"] += i
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_attribute_aug_assign(self) -> None:
+        code = """
+class Box:
+    def bump(self, k):
+        for i in range(k):
+            self.n += 1
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_module_level_loop_carried_value(self) -> None:
+        code = """
+prev = 0
+for i in range(5):
+    prev = prev + i
+print(prev)
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_loop_variable_read_after_loop(self) -> None:
+        code = """
+for j in range(3):
+    print(j)
+print(j)
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_call_to_function_mutating_outer_state(self) -> None:
+        code = """
+res = {}
+def fill(k):
+    res[k] = k * k
+for k in range(3):
+    fill(k)
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_call_to_closure_appending(self) -> None:
+        code = """
+def make():
+    acc = []
+    def add(v):
+        acc.append(v)
+    for i in range(4):
+        add(i)
+    return acc
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_repeated_accumulator(self) -> None:
+        code = """
+total = 0
+for i in range(5):
+    total += i
+    total += 1
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_accumulator_read_in_body(self) -> None:
+        code = """
+total = 0
+for i in range(5):
+    total += i
+    print(total)
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_indexed_store_reading_other_elements(self) -> None:
+        code = """
+a = [1] * 6
+for i in range(6):
+    a[i] = a[i - 1] + 1
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_skip_constant_index_store(self) -> None:
+        code = """
+a = [0] * 3
+for i in range(3):
+    a[0] = i
+        """
+        assert count_parallel_loops(code) == 0
+
+    def test_loop_local_names_still_parallelized(self) -> None:
+        code = """
+for i in range(4):
+    temp = i * 2
+    print(temp)
+for i in range(4):
+    print(i)
+        """
+        assert count_parallel_loops(code) == 2
+
+    def test_multiple_accumulations_values(self) -> None:
+        code = """
+sum_x = 0
+sum_y = 0
+for i in range(10):
+    sum_x += i
+    sum_y += i * 2
+        """
+        namespace = run_transformed(code)
+        assert namespace["sum_x"] == 45
+        assert namespace["sum_y"] == 90
+
+    def test_indexed_store_into_dict(self) -> None:
+        code = """
+d = {}
+for k in range(4):
+    d[k] = k + 100
+        """
+        namespace = run_transformed(code)
+        assert namespace["d"] == {0: 100, 1: 101, 2: 102, 3: 103}
+
+    def test_indexed_store_with_step(self) -> None:
+        code = """
+lst = [0] * 5
+for i in range(0, 5, 2):
+    lst[i] = 9
+        """
+        namespace = run_transformed(code)
+        assert namespace["lst"] == [9, 0, 9, 0, 9]
+
+    def test_indexed_store_reading_same_element(self) -> None:
+        code = """
+b = [2] * 4
+for i in range(4):
+    b[i] = b[i] * 10
+        """
+        p = HyperAutoParallelizer()
+        tree = transform_code(code, p)
+        assert p.loop_counter == 1
+        namespace = {"HyperBoost": SequentialBoost}
+        exec(compile(tree, filename="<test>", mode="exec"), namespace)
+        assert namespace["b"] == [20, 20, 20, 20]

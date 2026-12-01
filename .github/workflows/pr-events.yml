@@ -1,0 +1,59 @@
+name: pr-events
+on:
+  pull_request_target:
+    types: [opened, edited, closed, reopened, synchronize]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited]
+  workflow_run:
+    workflows: [Check]
+    types: [completed]
+permissions:
+  contents: write
+jobs:
+  record:
+    if: >-
+      (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
+      (!startsWith(github.event_name, 'pull_request_review') || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record event
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          git init -q e && cd e
+          git config user.name pr-events
+          git config user.email pr-events@users.noreply.github.com
+          url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git ls-remote "$url" 'refs/pr-events/*' | cut -f2 > existing
+          E="$GITHUB_EVENT_PATH"
+          record() {
+            grep -qxF "refs/pr-events/$1" existing && return 0
+            printf '%s' "$2" > type
+            git add event.json type
+            c=$(git commit-tree "$(git write-tree)" -m "$2")
+            git push -q "$url" "$c:refs/pr-events/$1" || true
+          }
+          save() {
+            jq -cS --arg k "$1" --argjson pr "$2" '{pr: $pr, kind: $k, id, user: {login: .user.login}, state: (.state | if . then ascii_downcase else null end), path, body} | with_entries(select(.value != null))' > item.json
+            jq -c --slurpfile i item.json '$i[0] + {action, changes} | with_entries(select(.value != null))' "$E" > event.json
+            record "$1-$(jq -r .id item.json)-$(git hash-object item.json | cut -c1-12)" "$1"
+          }
+          case "$GITHUB_EVENT_NAME" in
+            issue_comment)
+              jq .comment "$E" | save issue_comment "$(jq .issue.number "$E")" ;;
+            pull_request_review)
+              jq .review "$E" | save review "$(jq .pull_request.number "$E")" ;;
+            pull_request_review_comment)
+              jq .comment "$E" | save review_comment "$(jq .pull_request.number "$E")" ;;
+            pull_request_target|workflow_run)
+              jq -c '{action, number, before, after, changes,
+                pull_request: (.pull_request | if . then {number, title, user: {login: .user.login}, head: {ref: .head.ref, sha: .head.sha}, merged} else null end),
+                workflow_run: (.workflow_run | if . then {name, head_sha, conclusion} else null end)}
+                | with_entries(select(.value != null))' "$E" > event.json
+              record "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$GITHUB_EVENT_NAME" ;;
+          esac

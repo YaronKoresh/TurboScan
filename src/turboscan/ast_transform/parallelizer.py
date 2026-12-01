@@ -160,6 +160,33 @@ class HyperAutoParallelizer(ast.NodeTransformer):
         self.process_safe_count = 0
         self.vectorized_count = 0
         self.scope_stack = []
+        self._scope_nodes = []
+        self._imported_modules = set()
+        self._function_defs = {}
+        self._mutating_functions = {}
+        self.MUTATING_METHODS = {
+            "append",
+            "extend",
+            "insert",
+            "remove",
+            "pop",
+            "popitem",
+            "clear",
+            "update",
+            "add",
+            "discard",
+            "setdefault",
+            "sort",
+            "reverse",
+            "appendleft",
+            "extendleft",
+            "popleft",
+            "rotate",
+            "put",
+            "put_nowait",
+            "__setitem__",
+            "__delitem__",
+        }
         self.STRICT_UNSAFE_MODULES = {
             "socket",
             "subprocess",
@@ -230,7 +257,20 @@ class HyperAutoParallelizer(ast.NodeTransformer):
                     f"  [LRU Fix] Removed {self.lru_removed_count} @lru_cache decorators for multiprocessing"
                 )
 
+        self._imported_modules = {
+            (alias.asname or alias.name).split(".")[0]
+            for child in ast.walk(node)
+            if isinstance(child, ast.Import)
+            for alias in child.names
+        }
+        self._function_defs = {}
+        self._mutating_functions = {}
+        for child in ast.walk(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._function_defs.setdefault(child.name, []).append(child)
+        self._scope_nodes.append(node)
         self.generic_visit(node)
+        self._scope_nodes.pop()
         return node
 
     def _are_nodes_equal(self, node1: ast.AST, node2: ast.AST) -> bool:
@@ -587,15 +627,10 @@ class HyperAutoParallelizer(ast.NodeTransformer):
                 assign.targets[0], ast.Subscript
             ):
                 sub = assign.targets[0]
-                if isinstance(sub.value, ast.Name):
-                    slice_node = sub.slice
-                    is_simple_subscript = isinstance(
-                        slice_node, (ast.Name, ast.Constant)
-                    )
-                    if is_simple_subscript:
-                        target_list_name = sub.value.id
-                        can_use_processes = not uses_complex_objects
-                        assignment_node = assign
+                if self._is_loop_indexed_store(sub, node):
+                    target_list_name = sub.value.id
+                    can_use_processes = not uses_complex_objects
+                    assignment_node = assign
 
         worker_body = []
         return_values = []
@@ -690,13 +725,29 @@ class HyperAutoParallelizer(ast.NodeTransformer):
             run_func_name = worker_name
             extra_funcs = [worker_func]
 
+        result_nodes = list(extra_funcs)
+        run_iter = node.iter
+        if not accumulations and can_use_processes and target_list_name:
+            items_var = f"_hyper_items_{self.loop_counter}"
+            result_nodes.append(
+                ast.Assign(
+                    targets=[ast.Name(id=items_var, ctx=ast.Store())],
+                    value=ast.Call(
+                        func=ast.Name(id="list", ctx=ast.Load()),
+                        args=[node.iter],
+                        keywords=[],
+                    ),
+                )
+            )
+            run_iter = ast.Name(id=items_var, ctx=ast.Load())
+
         run_call = ast.Call(
             func=ast.Attribute(
                 value=ast.Name(id="HyperBoost", ctx=ast.Load()),
                 attr="run",
                 ctx=ast.Load(),
             ),
-            args=[ast.Name(id=run_func_name, ctx=ast.Load()), node.iter],
+            args=[ast.Name(id=run_func_name, ctx=ast.Load()), run_iter],
             keywords=[
                 ast.keyword(arg="quiet", value=ast.Constant(value=True)),
                 ast.keyword(
@@ -705,7 +756,6 @@ class HyperAutoParallelizer(ast.NodeTransformer):
             ],
         )
 
-        result_nodes = list(extra_funcs)
         if accumulations:
             results_var = f"_hyper_deltas_{self.loop_counter}"
             results_assign = ast.Assign(
@@ -713,8 +763,18 @@ class HyperAutoParallelizer(ast.NodeTransformer):
                 value=run_call,
             )
             result_nodes.append(results_assign)
-            for var_name, aug_node in accumulations.items():
+            multiple = len(accumulations) > 1
+            for position, (var_name, aug_node) in enumerate(
+                accumulations.items()
+            ):
                 delta_var = f"_d_{self.loop_counter}"
+                delta_value = ast.Name(id=delta_var, ctx=ast.Load())
+                if multiple:
+                    delta_value = ast.Subscript(
+                        value=delta_value,
+                        slice=ast.Constant(value=position),
+                        ctx=ast.Load(),
+                    )
                 agg_loop = ast.For(
                     target=ast.Name(id=delta_var, ctx=ast.Store()),
                     iter=ast.Name(id=results_var, ctx=ast.Load()),
@@ -722,22 +782,49 @@ class HyperAutoParallelizer(ast.NodeTransformer):
                         ast.AugAssign(
                             target=ast.Name(id=var_name, ctx=ast.Store()),
                             op=aug_node.op,
-                            value=ast.Name(id=delta_var, ctx=ast.Load()),
+                            value=delta_value,
                         )
                     ],
                     orelse=[],
                 )
                 result_nodes.append(agg_loop)
         elif can_use_processes and target_list_name:
-            boost_action = ast.Assign(
-                targets=[
-                    ast.Subscript(
-                        value=ast.Name(id=target_list_name, ctx=ast.Load()),
-                        slice=ast.Slice(lower=None, upper=None, step=None),
-                        ctx=ast.Store(),
+            key_var = f"_hyper_key_{self.loop_counter}"
+            value_var = f"_hyper_value_{self.loop_counter}"
+            boost_action = ast.For(
+                target=ast.Tuple(
+                    elts=[
+                        ast.Name(id=key_var, ctx=ast.Store()),
+                        ast.Name(id=value_var, ctx=ast.Store()),
+                    ],
+                    ctx=ast.Store(),
+                ),
+                iter=ast.Call(
+                    func=ast.Name(id="zip", ctx=ast.Load()),
+                    args=[
+                        ast.Name(
+                            id=f"_hyper_items_{self.loop_counter}",
+                            ctx=ast.Load(),
+                        ),
+                        run_call,
+                    ],
+                    keywords=[],
+                ),
+                body=[
+                    ast.Assign(
+                        targets=[
+                            ast.Subscript(
+                                value=ast.Name(
+                                    id=target_list_name, ctx=ast.Load()
+                                ),
+                                slice=ast.Name(id=key_var, ctx=ast.Load()),
+                                ctx=ast.Store(),
+                            )
+                        ],
+                        value=ast.Name(id=value_var, ctx=ast.Load()),
                     )
                 ],
-                value=run_call,
+                orelse=[],
             )
             result_nodes.append(boost_action)
         else:
@@ -1185,8 +1272,10 @@ class HyperAutoParallelizer(ast.NodeTransformer):
     def visit_FunctionDef(self, node):
         locals_map, args_map = self._analyze_local_scope(node)
         self.scope_stack.append((locals_map, args_map))
+        self._scope_nodes.append(node)
         self.generic_visit(node)
         node.body = self._optimize_sequence(node.body)
+        self._scope_nodes.pop()
         self.scope_stack.pop()
         return node
 
@@ -1421,6 +1510,208 @@ class HyperAutoParallelizer(ast.NodeTransformer):
 
         return False
 
+    def _root_name(self, node: ast.AST) -> Optional[str]:
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            node = node.value
+        if isinstance(node, ast.Name):
+            return node.id
+        return None
+
+    def _names_used_outside(
+        self, loop: ast.For, scope: ast.AST
+    ) -> Tuple[Set[str], Set[str]]:
+        loads = set()
+        stores = set()
+
+        def visit(current, shadowed):
+            if current is loop:
+                return
+            if isinstance(current, ast.Name):
+                if isinstance(current.ctx, ast.Load):
+                    if current.id not in shadowed:
+                        loads.add(current.id)
+                else:
+                    stores.add(current.id)
+                return
+            if isinstance(current, (ast.For, ast.AsyncFor)):
+                visit(current.target, shadowed)
+                visit(current.iter, shadowed)
+                inner = shadowed | self._extract_names_from_target(
+                    current.target
+                )
+                for stmt in current.body + current.orelse:
+                    visit(stmt, inner)
+                return
+            if isinstance(
+                current,
+                (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp),
+            ):
+                inner = set(shadowed)
+                for generator in current.generators:
+                    inner |= self._extract_names_from_target(generator.target)
+                for child in ast.iter_child_nodes(current):
+                    visit(child, inner)
+                return
+            if (
+                isinstance(
+                    current,
+                    (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda),
+                )
+                and current is not scope
+            ):
+                args = current.args
+                params = {
+                    arg.arg
+                    for arg in args.posonlyargs + args.args + args.kwonlyargs
+                }
+                if args.vararg:
+                    params.add(args.vararg.arg)
+                if args.kwarg:
+                    params.add(args.kwarg.arg)
+                for child in ast.iter_child_nodes(current):
+                    visit(child, shadowed | params)
+                return
+            for child in ast.iter_child_nodes(current):
+                visit(child, shadowed)
+
+        visit(scope, frozenset())
+        return loads, stores
+
+    def _is_range_loop(self, node: ast.For) -> bool:
+        return (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+        )
+
+    def _is_loop_indexed_store(self, target: ast.AST, node: ast.For) -> bool:
+        return (
+            isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and isinstance(node.target, ast.Name)
+            and isinstance(target.slice, ast.Name)
+            and target.slice.id == node.target.id
+            and self._is_range_loop(node)
+        )
+
+    def _reads_other_elements(
+        self, value: ast.AST, target: ast.Subscript
+    ) -> bool:
+        container = target.value.id
+        same_element = ast.dump(target.slice)
+        name_reads = 0
+        element_reads = 0
+        for child in ast.walk(value):
+            if isinstance(child, ast.Name) and child.id == container:
+                name_reads += 1
+            if (
+                isinstance(child, ast.Subscript)
+                and isinstance(child.value, ast.Name)
+                and child.value.id == container
+                and ast.dump(child.slice) == same_element
+            ):
+                element_reads += 1
+        return name_reads != element_reads
+
+    def _function_mutates_outer(self, name: str) -> bool:
+        if name in self._mutating_functions:
+            return self._mutating_functions[name]
+        self._mutating_functions[name] = False
+        result = any(
+            self._body_mutates_outer(definition)
+            for definition in self._function_defs.get(name, [])
+        )
+        self._mutating_functions[name] = result
+        return result
+
+    def _body_mutates_outer(self, function: ast.AST) -> bool:
+        local_names = self._get_all_assigned_names(
+            function.body, include_aug=False
+        )
+        for stmt in function.body:
+            for child in ast.walk(stmt):
+                if isinstance(child, (ast.Global, ast.Nonlocal)):
+                    return True
+                if isinstance(child, ast.Call):
+                    if isinstance(child.func, ast.Name):
+                        if self._function_mutates_outer(child.func.id):
+                            return True
+                    elif (
+                        isinstance(child.func, ast.Attribute)
+                        and child.func.attr in self.MUTATING_METHODS
+                    ):
+                        root = self._root_name(child.func.value)
+                        if root is not None and root not in local_names:
+                            return True
+                if isinstance(
+                    child, (ast.Subscript, ast.Attribute)
+                ) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                    root = self._root_name(child)
+                    if root is not None and root not in local_names:
+                        return True
+        return False
+
+    def _mutates_outer_state(self, node: ast.For) -> bool:
+        loop_locals = self._get_loop_local_vars(node)
+        safe_call_roots = loop_locals | self._imported_modules
+        allowed_stores = set()
+        for stmt in node.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and self._is_loop_indexed_store(stmt.targets[0], node)
+                and not self._reads_other_elements(stmt.value, stmt.targets[0])
+            ):
+                allowed_stores.add(id(stmt.targets[0]))
+        for stmt in node.body:
+            for child in ast.walk(stmt):
+                if isinstance(child, ast.Call) and isinstance(
+                    child.func, ast.Attribute
+                ):
+                    root = self._root_name(child.func.value)
+                    if root is not None and root not in safe_call_roots:
+                        return True
+                if (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Name)
+                    and child.func.id not in loop_locals
+                    and self._function_mutates_outer(child.func.id)
+                ):
+                    return True
+                if isinstance(
+                    child, (ast.Subscript, ast.Attribute)
+                ) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                    root = self._root_name(child)
+                    if (
+                        root is not None
+                        and root not in loop_locals
+                        and id(child) not in allowed_stores
+                    ):
+                        return True
+        return False
+
+    def _has_unsafe_accumulations(
+        self, node: ast.For, accumulations: Dict[str, ast.AugAssign]
+    ) -> bool:
+        if not accumulations:
+            return False
+        counts = dict.fromkeys(accumulations, 0)
+        for stmt in node.body:
+            for child in ast.walk(stmt):
+                if (
+                    isinstance(child, ast.AugAssign)
+                    and isinstance(child.target, ast.Name)
+                    and child.target.id in counts
+                ):
+                    counts[child.target.id] += 1
+                if (
+                    isinstance(child, ast.Name)
+                    and isinstance(child.ctx, ast.Load)
+                    and child.id in accumulations
+                ):
+                    return True
+        return any(count > 1 for count in counts.values())
+
     def _uses_name(self, node: ast.AST, name: str) -> bool:
         if node is None:
             return False
@@ -1482,6 +1773,18 @@ class HyperAutoParallelizer(ast.NodeTransformer):
         if self._has_multidim_subscript_assignment(node):
             return node
 
+        if self._mutates_outer_state(node):
+            return node
+
+        loads_outside = set()
+        stores_outside = set()
+        if self._scope_nodes:
+            loads_outside, stores_outside = self._names_used_outside(
+                node, self._scope_nodes[-1]
+            )
+        if self._extract_names_from_target(node.target) & loads_outside:
+            return node
+
         is_candidate = False
         if isinstance(node.iter, ast.Call) and isinstance(
             node.iter.func, ast.Name
@@ -1498,12 +1801,14 @@ class HyperAutoParallelizer(ast.NodeTransformer):
             return node
 
         accumulations = self._get_accumulations(node)
+        if self._has_unsafe_accumulations(node, accumulations):
+            return node
         outer_reads = self._get_loop_outer_reads(node)
 
-        outer_scope_vars = set()
+        outer_scope_vars = loads_outside | stores_outside
         if self.scope_stack:
             locals_created, arguments = self.scope_stack[-1]
-            outer_scope_vars = locals_created | arguments
+            outer_scope_vars |= locals_created | arguments
 
         if self._has_problematic_loop_patterns(
             node, outer_scope_vars, set(accumulations.keys())

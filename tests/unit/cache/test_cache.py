@@ -37,7 +37,7 @@ class TestBloomFilter:
 
     def test_rejects_non_integer_capacity(self) -> None:
         with pytest.raises(TypeError, match="capacity"):
-            BloomFilter(capacity=10.5)  # type: ignore[arg-type]
+            BloomFilter(capacity=10.5)
 
     def test_tiny_filter_with_loose_error_rate_still_works(self) -> None:
         bf = BloomFilter(capacity=1, error_rate=0.99)

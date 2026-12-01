@@ -2,6 +2,8 @@ name: pr-events
 on:
   pull_request_target:
     types: [opened, edited, closed, reopened, synchronize]
+  issues:
+    types: [opened, edited, closed, reopened]
   issue_comment:
     types: [created, edited]
   pull_request_review:
@@ -15,9 +17,7 @@ permissions:
   contents: write
 jobs:
   record:
-    if: >-
-      (github.event_name != 'issue_comment' || github.event.issue.pull_request) &&
-      (!startsWith(github.event_name, 'pull_request_review') || github.event.pull_request.head.repo.full_name == github.repository)
+    if: ${{ !startsWith(github.event_name, 'pull_request_review') || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     steps:
       - name: Record event
@@ -39,13 +39,17 @@ jobs:
             git push -q "$url" "$c:refs/pr-events/$1" || true
           }
           save() {
-            jq -cS --arg k "$1" --argjson pr "$2" '{pr: $pr, kind: $k, id, user: {login: .user.login}, state: (.state | if . then ascii_downcase else null end), path, body} | with_entries(select(.value != null))' > item.json
+            jq -cS --arg k "$1" --argjson pr "$2" '{pr: $pr, kind: $k, id, title, user: {login: .user.login}, state: (.state | if . then ascii_downcase else null end), path, body} | with_entries(select(.value != null))' > item.json
             jq -c --slurpfile i item.json '$i[0] + {action, changes} | with_entries(select(.value != null))' "$E" > event.json
             record "$1-$(jq -r .id item.json)-$(git hash-object item.json | cut -c1-12)" "$1"
           }
           case "$GITHUB_EVENT_NAME" in
+            issues)
+              jq .issue "$E" | save issue "$(jq .issue.number "$E")" ;;
             issue_comment)
-              jq .comment "$E" | save issue_comment "$(jq .issue.number "$E")" ;;
+              k=issue_comment
+              if [ "$(jq '.issue.pull_request == null' "$E")" = true ]; then k=issue_thread_comment; fi
+              jq .comment "$E" | save "$k" "$(jq .issue.number "$E")" ;;
             pull_request_review)
               jq .review "$E" | save review "$(jq .pull_request.number "$E")" ;;
             pull_request_review_comment)

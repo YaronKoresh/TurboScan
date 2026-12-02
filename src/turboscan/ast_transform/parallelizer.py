@@ -1717,8 +1717,6 @@ class HyperAutoParallelizer(ast.NodeTransformer):
             return True
         if isinstance(node, ast.Tuple):
             return any(self._uses_name(elt, name) for elt in node.elts)
-        if isinstance(node, ast.Index):
-            return self._uses_name(node.value, name)
         return any(
             self._uses_name(child, name) for child in ast.iter_child_nodes(node)
         )

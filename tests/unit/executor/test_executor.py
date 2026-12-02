@@ -1,3 +1,5 @@
+import py_compile
+import zipfile
 from unittest.mock import patch
 
 import pytest
@@ -19,11 +21,9 @@ class TestHyperExecutor:
         ), patch("turboscan.executor.executor.JITInjector") as MockJIT, patch(
             "turboscan.executor.executor.HyperAutoParallelizer"
         ) as MockParallelizer, patch(
-            "turboscan.executor.executor.FAST_READER"
-        ) as MockReader, patch("turboscan.executor.executor.NUMBA_AVAIL", True):
+            "turboscan.executor.executor.NUMBA_AVAIL", True
+        ):
             MockAuditor.return_value.run.return_value = (0, 0)
-
-            MockReader.read_file.return_value = "print('hello')"
 
             executor = HyperExecutor(
                 str(script_file), audit_first=True, optimize=True
@@ -139,3 +139,40 @@ class TestOptimizedExecution:
         executor = HyperExecutor(str(script_file), audit_first=False)
         executor.execute()
         assert "16" in capsys.readouterr().out
+
+
+class TestNonUtf8Targets:
+    def _execute(self, path) -> None:
+        with patch("turboscan.executor.executor.RICH_AVAIL", False):
+            HyperExecutor(str(path), audit_first=False).execute()
+
+    def test_compiled_bytecode_runs(self, tmp_path, capsys) -> None:
+        source = tmp_path / "app.py"
+        source.write_text("print('from pyc')\n", encoding="utf-8")
+        compiled = tmp_path / "app.pyc"
+        py_compile.compile(str(source), cfile=str(compiled), doraise=True)
+        self._execute(compiled)
+        assert "from pyc" in capsys.readouterr().out
+
+    def test_pyc_for_other_python_is_rejected(self, tmp_path, capsys) -> None:
+        compiled = tmp_path / "app.pyc"
+        compiled.write_bytes(b"\x00\x00\r\n" + b"\x00" * 12)
+        with pytest.raises(SystemExit) as excinfo:
+            self._execute(compiled)
+        assert excinfo.value.code == 1
+        assert "another Python version" in capsys.readouterr().out
+
+    def test_zip_application_runs(self, tmp_path, capsys) -> None:
+        archive = tmp_path / "app.pyz"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("__main__.py", "print('from zip')\n")
+        self._execute(archive)
+        assert "from zip" in capsys.readouterr().out
+
+    def test_coding_declaration_is_honored(self, tmp_path, capsys) -> None:
+        script = tmp_path / "script.py"
+        script.write_bytes(
+            "# -*- coding: cp1255 -*-\nprint('שלום')\n".encode("cp1255")
+        )
+        self._execute(script)
+        assert "שלום" in capsys.readouterr().out

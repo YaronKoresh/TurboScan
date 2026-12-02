@@ -2,8 +2,11 @@
 
 import ast
 import builtins
+import importlib.util
+import marshal
 import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Dict
 
@@ -36,7 +39,6 @@ from turboscan.cache.hyper_cache import HYPER_CACHE
 from turboscan.execution.hyper_boost import GPU_COUNT, HyperBoost
 from turboscan.gpu.accelerator import GPU_ACCELERATOR
 from turboscan.hardware.config import HARDWARE
-from turboscan.io.file_reader import FAST_READER
 from turboscan.jit.injector import JITInjector, safe_njit
 
 
@@ -160,7 +162,40 @@ class HyperExecutor:
                 print("Execution aborted.")
                 sys.exit(1)
         print("\n[Phase 2/3] Optimizing code...")
-        source_code = FAST_READER.read_file(self.script_path)
+        compiled_code = self._load_non_source()
+        if compiled_code is None:
+            compiled_code = self._compile_source()
+        print("\n[Phase 3/3] Executing...")
+        print("=" * 60)
+        sys.path.insert(0, str(self.script_path.parent))
+        global_env = self._prepare_globals()
+        start_time = time.perf_counter()
+        exit_code = 0
+        try:
+            exec(compiled_code, global_env)
+        except KeyboardInterrupt:
+            print("\n\nExecution interrupted.")
+            exit_code = 130
+        except SystemExit as e:
+            exit_code = self._exit_code(e.code)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            exit_code = 1
+        elapsed = time.perf_counter() - start_time
+        print("=" * 60)
+        print(f"\n✅ Execution completed in {elapsed:.3f}s")
+        cache_stats = HYPER_CACHE.stats
+        if cache_stats["hits"] + cache_stats["misses"] > 0:
+            print(
+                f"   Cache: {cache_stats['hit_rate']:.1%} hit rate ({cache_stats['hits']} hits, {cache_stats['misses']} misses)"
+            )
+        if exit_code:
+            sys.exit(exit_code)
+
+    def _compile_source(self) -> Any:
+        source_code = self._read_source()
         try:
             tree = ast.parse(source_code)
             if self.optimize:
@@ -199,34 +234,35 @@ class HyperExecutor:
             compiled_code = compile(
                 source_code, filename=str(self.script_path), mode="exec"
             )
-        print("\n[Phase 3/3] Executing...")
-        print("=" * 60)
-        sys.path.insert(0, str(self.script_path.parent))
-        global_env = self._prepare_globals()
-        start_time = time.perf_counter()
-        exit_code = 0
-        try:
-            exec(compiled_code, global_env)
-        except KeyboardInterrupt:
-            print("\n\nExecution interrupted.")
-            exit_code = 130
-        except SystemExit as e:
-            exit_code = self._exit_code(e.code)
-        except Exception:
-            import traceback
+        return compiled_code
 
-            traceback.print_exc()
-            exit_code = 1
-        elapsed = time.perf_counter() - start_time
-        print("=" * 60)
-        print(f"\n✅ Execution completed in {elapsed:.3f}s")
-        cache_stats = HYPER_CACHE.stats
-        if cache_stats["hits"] + cache_stats["misses"] > 0:
-            print(
-                f"   Cache: {cache_stats['hit_rate']:.1%} hit rate ({cache_stats['hits']} hits, {cache_stats['misses']} misses)"
+    def _read_source(self) -> str:
+        """Decode the script like Python does: BOM, then coding cookie."""
+        try:
+            return importlib.util.decode_source(self.script_path.read_bytes())
+        except (OSError, SyntaxError, LookupError, UnicodeDecodeError) as e:
+            print(f"Error: Cannot decode '{self.script_path}': {e}")
+            sys.exit(1)
+
+    def _load_non_source(self) -> Any:
+        """Return code for a .pyc file or zip application, else None."""
+        path = self.script_path
+        if zipfile.is_zipfile(path):
+            print("   Zip application: running without optimization.")
+            launcher = (
+                "import runpy\n"
+                f"runpy.run_path({str(path)!r}, run_name='__main__')\n"
             )
-        if exit_code:
-            sys.exit(exit_code)
+            return compile(launcher, filename=str(path), mode="exec")
+        with open(path, "rb") as f:
+            header = f.read(16)
+            if header[:4] == importlib.util.MAGIC_NUMBER:
+                print("   Compiled bytecode: running without optimization.")
+                return marshal.loads(f.read())
+        if path.suffix.lower() == ".pyc":
+            print(f"Error: '{path}' was compiled for another Python version.")
+            sys.exit(1)
+        return None
 
     @staticmethod
     def _exit_code(code: Any) -> int:

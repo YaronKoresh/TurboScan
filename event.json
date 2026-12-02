@@ -1,0 +1,1 @@
+{"action":"opened","number":11,"pull_request":{"number":11,"title":"Fix null byte error on compiled scripts","user":{"login":"YaronKoresh"},"head":{"ref":"fix/run-pyc-and-zipapps","sha":"0b2ac8dea60e8802964e388fba22a8577644197f"},"merged":false}}

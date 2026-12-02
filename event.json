@@ -1,0 +1,1 @@
+{"action":"closed","number":9,"pull_request":{"number":9,"title":"Remove deprecated ast.Index check from parallelizer","user":{"login":"YaronKoresh"},"head":{"ref":"refactor/drop-deprecated-ast-index","sha":"aeb854d5405810b387ce74a7c1cef0bf049b9549"},"merged":true}}

@@ -2,7 +2,12 @@ import ast
 
 import pytest
 
-from turboscan.jit.injector import JIT_INJECTOR, NUMBA_AVAIL, JITInjector
+from turboscan.jit.injector import (
+    JIT_INJECTOR,
+    NUMBA_AVAIL,
+    JITInjector,
+    safe_njit,
+)
 
 
 def parse_code(code_str):
@@ -448,3 +453,77 @@ def test_global_jit_injector() -> None:
 
     assert JIT_INJECTOR is not None
     assert isinstance(JIT_INJECTOR, JITInjector)
+
+
+def test_inject_uses_safe_decorator() -> None:
+    code = """
+def simple(x):
+    result = 0
+    for i in range(x):
+        result += i * i
+    return result
+    """
+    tree = parse_module(code)
+    JITInjector().inject(tree)
+    decorators = tree.body[0].decorator_list
+    if NUMBA_AVAIL:
+        assert decorators[0].func.id == "_hyper_njit"
+    else:
+        assert decorators == []
+
+
+def test_inject_skips_safe_decorated() -> None:
+    code = """
+@_hyper_njit(cache=True)
+def simple(x):
+    result = 0
+    for i in range(x):
+        result += i * i
+    return result
+    """
+    injector = JITInjector()
+    injector.inject(parse_module(code))
+    assert injector.jit_count == 0
+
+
+@pytest.mark.skipif(not NUMBA_AVAIL, reason="numba is not installed")
+def test_safe_njit_falls_back_for_unsupported_arguments() -> None:
+    class Point:
+        def __init__(self, x) -> None:
+            self.x = x
+
+    @safe_njit(cache=False)
+    def norm(p):
+        return p.x * p.x + 1
+
+    assert norm(Point(3)) == 10
+    assert norm.fallback is True
+
+
+@pytest.mark.skipif(not NUMBA_AVAIL, reason="numba is not installed")
+def test_safe_njit_keeps_nested_calls_compiled() -> None:
+    @safe_njit(cache=False)
+    def inner(x):
+        return x * x + 1
+
+    @safe_njit(cache=False)
+    def outer(n):
+        total = 0
+        for i in range(n):
+            total += inner(i)
+        return total
+
+    assert outer(10) == 295
+    assert outer.fallback is False
+    assert inner.fallback is False
+
+
+@pytest.mark.skipif(not NUMBA_AVAIL, reason="numba is not installed")
+def test_safe_njit_propagates_runtime_errors() -> None:
+    @safe_njit(cache=False, error_model="python")
+    def divide(a, b):
+        return a / b
+
+    with pytest.raises(ZeroDivisionError):
+        divide(1, 0)
+    assert divide.fallback is False

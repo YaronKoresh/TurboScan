@@ -135,6 +135,18 @@ def f(x: "OrderedDict") -> None:
         self.validate_code(validator, code)
         assert validator.get_unused_imports() == ["deque"]
 
+    def test_module_attributes_are_defined(self, validator) -> None:
+        code = """
+print(__file__, __name__, __doc__, __builtins__)
+        """
+        errors, _ = self.validate_code(validator, code)
+        assert errors == []
+
+    def test_package_path_needs_init_file(self, validator) -> None:
+        errors, _ = self.validate_code(validator, "print(__path__)")
+        assert len(errors) == 1
+        assert "Name '__path__' is not defined" in errors[0][1]
+
     def test_tuple_unpacking(self, validator) -> None:
         """Should handle complex unpacking assignments."""
         code = """

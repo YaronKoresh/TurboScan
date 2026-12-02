@@ -1,0 +1,66 @@
+name: pr-events-fork
+on:
+  workflow_run:
+    workflows: [pr-events, Autobot Smart Link, Enforce Semantic Title, Check, CodeQL, Dependabot Automator, Dependency Review, Repository Janitor, Notify on Release, PR Size Check, Publish to PyPI, Close stale issues, Welcome New Contributors]
+    types: [completed]
+  schedule:
+    - cron: '23 */6 * * *'
+permissions:
+  contents: write
+  issues: read
+  pull-requests: read
+jobs:
+  snapshot:
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event.workflow_run.name != 'pr-events' ||
+      github.event.workflow_run.head_repository.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Snapshot comments and reviews
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          git init -q e && cd e
+          git config user.name pr-events
+          git config user.email pr-events@users.noreply.github.com
+          url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}"
+          git ls-remote "$url" 'refs/pr-events/*' | cut -f2 > existing
+          echo '{}' > none.json
+          E="$GITHUB_EVENT_PATH"
+          record() {
+            grep -qxF "refs/pr-events/$1" existing && return 0
+            printf '%s' "$2" > type
+            git add event.json type
+            c=$(git commit-tree "$(git write-tree)" -m "$2")
+            git push -q "$url" "$c:refs/pr-events/$1" || true
+            echo "refs/pr-events/$1" >> existing
+          }
+          save() {
+            jq -cS --arg k "$1" --argjson pr "$2" '{pr: $pr, kind: $k, id, user: {login: .user.login}, state: (.state | if . then ascii_downcase else null end), path, body} | with_entries(select(.value != null))' > item.json
+            jq -c --slurpfile i item.json '$i[0] + {action, changes} | with_entries(select(.value != null))' none.json > event.json
+            record "$1-$(jq -r .id item.json)-$(git hash-object item.json | cut -c1-12)" "$1"
+          }
+          updated_since() {
+            since=$(date -u -d "-$1 minutes" +%Y-%m-%dT%H:%M:%SZ)
+            gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&sort=updated&direction=desc&per_page=100" --jq ".[] | select(.updated_at >= \"$since\") | .number"
+          }
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            prs=$(updated_since 390)
+          else
+            prs=""
+            sha=$(jq -r .workflow_run.head_sha "$E")
+            case "$sha" in *[!0-9a-f]*) sha="" ;; esac
+            if [ -n "$sha" ]; then
+              prs=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq ".[] | select(.head.sha == \"$sha\") | .number")
+            fi
+            if [ -z "$prs" ]; then
+              prs=$(updated_since 60)
+            fi
+          fi
+          for n in $prs; do
+            gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" --paginate --jq '.[] | tojson' | while read -r o; do printf '%s' "$o" | save issue_comment "$n"; done
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$n/reviews" --paginate --jq '.[] | tojson' | while read -r o; do printf '%s' "$o" | save review "$n"; done
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$n/comments" --paginate --jq '.[] | tojson' | while read -r o; do printf '%s' "$o" | save review_comment "$n"; done
+          done

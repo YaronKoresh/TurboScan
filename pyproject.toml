@@ -92,7 +92,9 @@ indent-style = "space"
 # --- POE TASKS ---
 [tool.poe.tasks]
 # Quality Assurance
-test = "pytest tests/"
+test = ["test-js", "test-py"]
+test-js = { cmd = "node --test tests/autobot_smart_link_unified.test.cjs tests/autobot_scripts.test.cjs tests/smart_link_scripts.test.cjs tests/deterministic_scenario_lanes.test.cjs tests/autobot_adversarial.test.cjs" }
+test-py = { cmd = "pytest tests/" }
 compile = { cmd = "python -m compileall -q ." }
 pre-commit = { cmd = "pre-commit run --all-files", env = { SKIP = "no-commit-to-branch" } }
 clean = { cmd = '''python -Bc "

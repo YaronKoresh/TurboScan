@@ -37,7 +37,7 @@ from turboscan.execution.hyper_boost import GPU_COUNT, HyperBoost
 from turboscan.gpu.accelerator import GPU_ACCELERATOR
 from turboscan.hardware.config import HARDWARE
 from turboscan.io.file_reader import FAST_READER
-from turboscan.jit.injector import JITInjector
+from turboscan.jit.injector import JITInjector, safe_njit
 
 
 class HyperExecutor:
@@ -118,6 +118,7 @@ class HyperExecutor:
         }
         if NUMBA_AVAIL:
             global_env["njit"] = njit
+            global_env["_hyper_njit"] = safe_njit
             global_env["jit"] = jit
             global_env["vectorize"] = vectorize
             global_env["prange"] = prange

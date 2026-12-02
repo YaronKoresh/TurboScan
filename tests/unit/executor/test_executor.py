@@ -120,3 +120,22 @@ class TestScriptPathChecks:
         out = capsys.readouterr().out
         assert "Cannot read" in out
         assert "Permission denied" in out
+
+
+class TestOptimizedExecution:
+    def test_jit_function_with_object_argument_runs(
+        self, tmp_path, capsys
+    ) -> None:
+        script_file = tmp_path / "script.py"
+        script_file.write_text(
+            "class P:\n"
+            "    def __init__(self, x):\n"
+            "        self.x = x\n"
+            "def norm(p):\n"
+            "    return p.x * p.x + p.x * 2 + 1\n"
+            "print(norm(P(3)))\n",
+            encoding="utf-8",
+        )
+        executor = HyperExecutor(str(script_file), audit_first=False)
+        executor.execute()
+        assert "16" in capsys.readouterr().out

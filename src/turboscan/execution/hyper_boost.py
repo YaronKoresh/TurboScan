@@ -206,10 +206,9 @@ class HyperBoost:
 
     BATCH_SIZE = 128
     MIN_PARALLEL_ITEMS = 2
-    # Work estimated below this many seconds finishes faster in-process
-    # than it takes to hand it to a pool of workers.
+
     SEQUENTIAL_BUDGET_S = 0.5
-    # Items cheaper than this cost more to send to a worker than to run.
+
     MIN_ITEM_COST_S = 1e-4
     PROBE_TIME_S = 0.005
     LARGE_PAYLOAD_BYTES = 1 << 20
@@ -1049,7 +1048,7 @@ class HyperBoost:
         workers = max(1, min(HARDWARE.cpu_count, count))
         copies = workers if size > cls.LARGE_PAYLOAD_BYTES else workers * 4
         sequential = per_item * count
-        # Each copy is pickled, written, read and unpickled.
+
         parallel = (
             sequential / workers
             + 4 * ship_once * min(copies, count)

@@ -42,8 +42,6 @@ class SafeJitFunction:
             try:
                 return self.dispatcher(*args, **kwargs)
             except (NumbaError, TypeError):
-                # Numba reports some unsupported argument types, such as
-                # nested lists, as TypeError while compiling.
                 self.fallback = True
         return self.py_func(*args, **kwargs)
 

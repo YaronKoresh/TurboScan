@@ -147,7 +147,18 @@ class JITInjector:
         for child in ast.walk(node):
             if isinstance(
                 child,
-                (ast.AsyncFunctionDef, ast.Await, ast.Yield, ast.YieldFrom),
+                (
+                    ast.AsyncFunctionDef,
+                    ast.Await,
+                    ast.Yield,
+                    ast.YieldFrom,
+                    ast.Import,
+                    ast.ImportFrom,
+                    ast.Global,
+                    ast.Nonlocal,
+                    ast.Try,
+                    ast.Lambda,
+                ),
             ):
                 return False
             if isinstance(child, ast.ClassDef) and child != node:
@@ -287,14 +298,27 @@ class JITInjector:
     def _is_vectorizable(self, node: ast.FunctionDef) -> bool:
         if not NUMBA_AVAIL:
             return False
-        for arg in node.args.args:
-            if arg.annotation is None:
+        args = node.args
+        if (
+            not args.args
+            or len(args.args) > 20
+            or args.posonlyargs
+            or args.kwonlyargs
+            or args.vararg
+            or args.kwarg
+            or args.defaults
+        ):
+            return False
+        for arg in args.args:
+            if not (
+                isinstance(arg.annotation, ast.Name)
+                and arg.annotation.id in ("int", "float", "complex", "bool")
+            ):
                 return False
-            if isinstance(arg.annotation, ast.Name):
-                if arg.annotation.id not in ("int", "float", "complex", "bool"):
-                    return False
-        args = node.args.args
-        if len(args) > 20:
+        if not any(
+            isinstance(child, ast.Return) and child.value is not None
+            for child in ast.walk(node)
+        ):
             return False
         body_size = sum(1 for _ in ast.walk(node))
         if body_size > 500:

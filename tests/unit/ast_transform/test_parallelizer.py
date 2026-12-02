@@ -294,13 +294,22 @@ for i in range(1000):
         assert p.vectorized_count == 1
 
     def test_task_parallelism_dispatcher(self) -> None:
-        """Sequence of independent calls should be batched."""
+        """Independent calls of pure functions should be batched."""
         code = """
+def area(w, h):
+    return w * h
+
+def total(values):
+    out = []
+    for v in values:
+        out.append(abs(v))
+    return sum(out)
+
 def main():
-    # Independent tasks
-    task1()
-    task2()
-    task3()
+    a = area(2, 3)
+    b = total([1, -2])
+    c = area(4, 5)
+    return a + b + c
 """
         p = HyperAutoParallelizer()
 
@@ -309,6 +318,41 @@ def main():
 
         assert p.task_counter >= 1
         assert "_hyper_task_worker" in ast.dump(tree)
+
+    def test_side_effect_calls_stay_in_process(self) -> None:
+        """Calls kept for their effects must not move to a worker."""
+        code = """
+import logging
+
+HANDLERS = []
+
+def install_handler():
+    HANDLERS.append(1)
+
+def register():
+    from os import getcwd
+    return getcwd()
+
+def notify(text):
+    logging.info(text)
+    return text
+
+def main(window):
+    install_handler()
+    register()
+    publish("a")
+    x = notify("b")
+    y = unknown()
+    w = window.width()
+    h = window.height()
+    return x, y, w, h
+"""
+        p = HyperAutoParallelizer()
+        tree = ast.parse(code)
+        p.visit(tree)
+
+        assert p.task_counter == 0
+        assert "_hyper_task_worker" not in ast.dump(tree)
 
     def test_task_parallelism_dependency_break(self) -> None:
         """Dependencies should break task batches."""

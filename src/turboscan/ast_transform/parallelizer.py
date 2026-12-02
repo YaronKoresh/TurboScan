@@ -195,6 +195,7 @@ class HyperAutoParallelizer(ast.NodeTransformer):
         self._imported_modules = set()
         self._function_defs = {}
         self._mutating_functions = {}
+        self._pure_functions = {}
         self.MUTATING_METHODS = {
             "append",
             "extend",
@@ -299,6 +300,7 @@ class HyperAutoParallelizer(ast.NodeTransformer):
         }
         self._function_defs = {}
         self._mutating_functions = {}
+        self._pure_functions = {}
         for child in ast.walk(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self._function_defs.setdefault(child.name, []).append(child)
@@ -1071,60 +1073,134 @@ class HyperAutoParallelizer(ast.NodeTransformer):
             ast.fix_missing_locations(n)
         return result_nodes
 
-    def _is_candidate_for_task(self, node: ast.AST) -> bool:
-
-        if isinstance(node, ast.Expr):
-            val = node.value
-            if isinstance(val, ast.Call):
-                if isinstance(val.func, ast.Attribute):
-                    name = val.func.attr
-                    if name not in (
-                        "print",
-                        "info",
-                        "debug",
-                        "warning",
-                        "error",
-                        "log",
-                        "write",
-                        "tqdm",
-                    ):
-                        return False
-
-        val = node.value if isinstance(node, (ast.Expr, ast.Assign)) else node
-        if not isinstance(val, ast.Call):
-            return False
-
-        func_name = ""
-        if isinstance(val.func, ast.Name):
-            func_name = val.func.id
-        elif isinstance(val.func, ast.Attribute):
-            func_name = val.func.attr
-
-        TRIVIAL_OPS = {
-            "print",
-            "len",
-            "str",
-            "int",
-            "float",
+    PURE_BUILTINS = frozenset(
+        {
+            "abs",
+            "all",
+            "any",
             "bool",
-            "type",
-            "isinstance",
-            "getattr",
-            "setattr",
-            "hasattr",
-            "append",
-            "extend",
-            "debug",
-            "info",
-            "warning",
-            "parse_args",
-            "add_argument",
-            "add_subparsers",
-            "add_parser",
-            "ArgumentParser",
-            "parse_known_args",
+            "complex",
+            "divmod",
+            "float",
+            "frozenset",
+            "int",
+            "len",
+            "max",
+            "min",
+            "pow",
+            "range",
+            "round",
+            "sorted",
+            "str",
+            "sum",
+            "tuple",
         }
-        return func_name not in TRIVIAL_OPS
+    )
+    PURE_MODULES = frozenset({"math", "cmath"})
+
+    def _is_candidate_for_task(self, node: ast.AST) -> bool:
+        """
+        Only ``name = pure_function(...)`` can run in another process.
+
+        A worker process has its own memory, so anything a task changes
+        besides its return value is lost, and calls kept only for their
+        side effects (expression statements) must stay in this process.
+        """
+        if not (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id in self._function_defs
+        ):
+            return False
+        return self._is_pure_expr(node.value)
+
+    def _is_pure_call(self, call: ast.Call) -> bool:
+        func = call.func
+        if isinstance(func, ast.Name):
+            if func.id in self._function_defs:
+                return self._is_pure_function(func.id)
+            return func.id in self.PURE_BUILTINS
+        return (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id in self.PURE_MODULES
+        )
+
+    def _is_pure_expr(self, node: ast.AST) -> bool:
+        for child in ast.walk(node):
+            if isinstance(child, (ast.Await, ast.Yield, ast.YieldFrom)):
+                return False
+            if isinstance(child, ast.NamedExpr):
+                return False
+            if isinstance(child, ast.Call) and not self._is_pure_call(child):
+                return False
+        return True
+
+    def _is_pure_function(self, name: str) -> bool:
+        if name in self._pure_functions:
+            return self._pure_functions[name]
+        self._pure_functions[name] = False
+        definitions = self._function_defs.get(name, [])
+        result = len(definitions) == 1 and self._is_pure_body(definitions[0])
+        self._pure_functions[name] = result
+        return result
+
+    def _is_pure_body(self, function: ast.AST) -> bool:
+        if not isinstance(function, ast.FunctionDef) or function.decorator_list:
+            return False
+        assigned = self._get_all_assigned_names(function.body, include_aug=True)
+        args = function.args
+        local_names = assigned | {
+            a.arg
+            for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]
+            + [a for a in (args.vararg, args.kwarg) if a is not None]
+        }
+        for stmt in function.body:
+            for child in ast.walk(stmt):
+                if isinstance(
+                    child,
+                    (
+                        ast.Global,
+                        ast.Nonlocal,
+                        ast.Import,
+                        ast.ImportFrom,
+                        ast.Await,
+                        ast.Yield,
+                        ast.YieldFrom,
+                        ast.With,
+                        ast.AsyncWith,
+                        ast.Delete,
+                        ast.FunctionDef,
+                        ast.AsyncFunctionDef,
+                        ast.ClassDef,
+                        ast.Lambda,
+                    ),
+                ):
+                    return False
+                if isinstance(child, ast.Call) and not (
+                    self._is_pure_call(child)
+                    or self._is_local_method_call(child, assigned)
+                ):
+                    return False
+                if isinstance(
+                    child, (ast.Subscript, ast.Attribute)
+                ) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                    root = self._root_name(child)
+                    if root is None or root not in local_names:
+                        return False
+        return True
+
+    def _is_local_method_call(self, call: ast.Call, assigned: Set[str]) -> bool:
+        """A method call on an object the function created itself."""
+        func = call.func
+        return (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id in assigned
+        )
 
     def _optimize_sequence(self, body_list: List[ast.AST]) -> List[ast.AST]:
         if not body_list or len(body_list) < 2:

@@ -8,6 +8,9 @@ from turboscan.registry.registry import HyperRegistry
 from turboscan.resolver.resolver import HyperResolver
 
 PYTHON_BUILTINS = frozenset(dir(builtins))
+IMPORT_GUARDS = frozenset(
+    {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"}
+)
 MODULE_ATTRIBUTES = frozenset(
     {"__file__", "__cached__", "__builtins__", "__annotations__"}
 )
@@ -36,12 +39,53 @@ class HyperValidator(ast.NodeVisitor):
         self.exported_names: Set[str] = set()
         self.check_unused = check_unused
         self.all_used_identifiers: Set[str] = set()
+        self._import_guard_depth = 0
 
     def report_error(self, lineno: int, msg: str) -> None:
         self.errors.append((lineno, msg))
 
     def report_warning(self, lineno: int, msg: str) -> None:
         self.warnings.append((lineno, msg))
+
+    def _report_missing_module(self, lineno: int, name: str, msg: str) -> None:
+        if self.resolver.is_internal_root(name):
+            self.report_error(lineno, msg)
+        elif not self._is_optional_import():
+            self.report_warning(lineno, msg)
+
+    def _is_optional_import(self) -> bool:
+        """Imports in a function or a try/except ImportError are optional."""
+        if self._import_guard_depth:
+            return True
+        return any(not scope.is_class for scope in self.scope_stack[1:])
+
+    @staticmethod
+    def _guards_imports(handler: ast.ExceptHandler) -> bool:
+        if handler.type is None:
+            return True
+        types = (
+            handler.type.elts
+            if isinstance(handler.type, ast.Tuple)
+            else [handler.type]
+        )
+        return any(
+            (isinstance(t, ast.Name) and t.id in IMPORT_GUARDS)
+            or (isinstance(t, ast.Attribute) and t.attr in IMPORT_GUARDS)
+            for t in types
+        )
+
+    def visit_Try(self, node) -> None:
+        guarded = any(self._guards_imports(h) for h in node.handlers)
+        if guarded:
+            self._import_guard_depth += 1
+        for item in node.body:
+            self.visit(item)
+        if guarded:
+            self._import_guard_depth -= 1
+        for item in [*node.handlers, *node.orelse, *node.finalbody]:
+            self.visit(item)
+
+    visit_TryStar = visit_Try
 
     def _resolve_abs(self, name: Optional[str], level: int) -> Optional[str]:
         if level == 0:
@@ -176,8 +220,8 @@ class HyperValidator(ast.NodeVisitor):
                         node.lineno, f"Unresolvable import '{name}'"
                     )
                 else:
-                    self.report_warning(
-                        node.lineno, f"Module '{name}' not found"
+                    self._report_missing_module(
+                        node.lineno, name, f"Module '{name}' not found"
                     )
 
     def visit_ImportFrom(self, node) -> None:
@@ -189,24 +233,24 @@ class HyperValidator(ast.NodeVisitor):
                 node.lineno, "Relative import beyond top-level package"
             )
             return
-        target_mod = abs_mod or ""
-        if target_mod and (not self.resolver.resolvable(target_mod)):
-            if self.resolver.is_internal_root(target_mod):
-                self.report_error(
-                    node.lineno, f"Module '{target_mod}' not found"
-                )
-            else:
-                self.report_warning(
-                    node.lineno, f"Module '{target_mod}' not found"
-                )
+        if mod_name == "__future__" and level == 0:
             return
-        mod_info = self.registry.modules.get(target_mod)
+        target_mod = abs_mod or ""
         for alias in node.names:
             if alias.name == "*":
                 continue
             asname = alias.asname or alias.name
             self.imports_map[asname] = (mod_name, level, alias.name)
             self.scope_stack[-1].defined_names.add(asname)
+        if target_mod and (not self.resolver.resolvable(target_mod)):
+            self._report_missing_module(
+                node.lineno, target_mod, f"Module '{target_mod}' not found"
+            )
+            return
+        mod_info = self.registry.modules.get(target_mod)
+        for alias in node.names:
+            if alias.name == "*":
+                continue
             potential_submod = (
                 f"{target_mod}.{alias.name}" if target_mod else alias.name
             )

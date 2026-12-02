@@ -1,0 +1,1 @@
+{"action":"synchronize","number":10,"before":"bc16f7915931dbb2809d194a0412d090fc002d7b","after":"8cb7f88187157ae4c3ea0de1a77922ace49019f0","pull_request":{"number":10,"title":"Use matrix Python version in Check","user":{"login":"YaronKoresh"},"head":{"ref":"ci/setup-python-matrix","sha":"8cb7f88187157ae4c3ea0de1a77922ace49019f0"},"merged":false}}

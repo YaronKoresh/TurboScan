@@ -23,11 +23,12 @@ Examples:
   python -m turboscan run script.py          Run with full optimization
   python -m turboscan run --fast script.py   Skip audit for faster startup
   python -m turboscan run script.py a b      Pass a and b to the script
+  python -m turboscan run -m mypkg a b       Run module mypkg like python -m
   python -m turboscan audit .                Audit current directory
   python -m turboscan audit /path/to/project Audit specific project
 
-Options of run must come before the script. Everything after the script is
-passed to the script unchanged.
+Options of run must come before the script or -m. Everything after the
+script, or after the module name, is passed to it unchanged.
 """
 
 
@@ -42,9 +43,9 @@ def main() -> None:
     run_parser = subparsers.add_parser(
         "run",
         help="Run a Python script with HYPER optimization",
-        usage="%(prog)s [options] script [script_args ...]",
+        usage="%(prog)s [options] (script | -m module) [args ...]",
     )
-    run_parser.add_argument("script", help="Script to execute")
+    run_parser.add_argument("script", nargs="?", help="Script to execute")
     run_parser.add_argument(
         "script_args", nargs=argparse.REMAINDER, help="Script arguments"
     )
@@ -59,6 +60,13 @@ def main() -> None:
     )
     run_parser.add_argument(
         "--debug", action="store_true", help="Enable Debug Mode"
+    )
+    run_parser.add_argument(
+        "-m",
+        dest="module",
+        nargs=argparse.REMAINDER,
+        metavar="module",
+        help="Run a library module as a script, like python -m",
     )
     audit_parser = subparsers.add_parser(
         "audit", help="Audit a project directory"
@@ -137,13 +145,22 @@ def main() -> None:
     elif args.command == "run":
         if args.debug:
             HyperBoost.set_debug(True)
-        sys.argv = [args.script, *args.script_args]
-        executor = HyperExecutor(
-            args.script,
-            audit_first=not args.fast,
-            optimize=not args.no_optimize,
-            inject_jit=not args.no_jit,
-        )
+        options = {
+            "audit_first": not args.fast,
+            "optimize": not args.no_optimize,
+            "inject_jit": not args.no_jit,
+        }
+        if args.module is not None:
+            if not args.module:
+                run_parser.error("argument -m: expected a module name")
+            module, *module_args = args.module
+            sys.argv = [module, *module_args]
+            executor = HyperExecutor(module, as_module=True, **options)
+        elif args.script is None:
+            run_parser.error("a script or -m module is required")
+        else:
+            sys.argv = [args.script, *args.script_args]
+            executor = HyperExecutor(args.script, **options)
         executor.execute()
     else:
         parser.print_help()

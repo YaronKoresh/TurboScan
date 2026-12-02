@@ -9,7 +9,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from rich.console import Console
@@ -38,6 +38,7 @@ from turboscan.ast_transform.parallelizer import HyperAutoParallelizer
 from turboscan.auditor.auditor import HyperAuditor
 from turboscan.cache.hyper_cache import HYPER_CACHE
 from turboscan.execution.hyper_boost import GPU_COUNT, HyperBoost
+from turboscan.executor.import_hook import ImportOptimizer
 from turboscan.gpu.accelerator import GPU_ACCELERATOR
 from turboscan.hardware.config import HARDWARE
 from turboscan.jit.injector import JITInjector, safe_njit
@@ -51,7 +52,10 @@ class HyperExecutor:
         optimize: bool = True,
         inject_jit: bool = True,
         as_module: bool = False,
+        optimize_imports: bool = True,
     ) -> None:
+        self.optimize_imports = optimize_imports
+        self.import_optimizer: Optional[ImportOptimizer] = None
         self.module_name: Optional[str] = script_path if as_module else None
         self._module_spec: Any = None
         self._module_code: Any = None
@@ -98,26 +102,37 @@ class HyperExecutor:
                 return True
         return True
 
-    def _optimize_ast(self, tree: ast.Module) -> ast.Module:
+    def _transform(self, tree: ast.Module) -> Tuple[ast.Module, Dict[str, int]]:
         parallelizer = HyperAutoParallelizer()
+        jit_on = self.inject_jit and NUMBA_AVAIL
+        if jit_on:
+            parallelizer.skip_functions = {
+                id(node) for node in JITInjector().njit_candidates(tree)
+            }
         tree = parallelizer.visit(tree)
-        self.stats["parallelized_loops"] = parallelizer.loop_counter
-        self.stats["parallelized_tasks"] = parallelizer.task_counter
-        if self.inject_jit and NUMBA_AVAIL:
+        stats = {
+            "parallelized_loops": parallelizer.loop_counter,
+            "parallelized_tasks": parallelizer.task_counter,
+            "jit_functions": 0,
+            "vectorized_functions": 0,
+        }
+        if jit_on:
             jit_injector = JITInjector()
             tree = jit_injector.inject(tree)
-            self.stats["jit_functions"] = jit_injector.jit_count
-            self.stats["vectorized_functions"] = jit_injector.vectorize_count
+            stats["jit_functions"] = jit_injector.jit_count
+            stats["vectorized_functions"] = jit_injector.vectorize_count
         ast.fix_missing_locations(tree)
+        return tree, stats
+
+    def _optimize_ast(self, tree: ast.Module) -> ast.Module:
+        tree, stats = self._transform(tree)
+        self.stats.update(stats)
         return tree
 
-    def _prepare_globals(self) -> Dict[str, Any]:
-        global_env = {
-            "__name__": "__main__",
-            "__file__": str(self.script_path),
-            "__builtins__": builtins,
-            "__package__": None,
-            "__spec__": None,
+    @staticmethod
+    def _runtime_globals() -> Dict[str, Any]:
+        """Names that optimized code refers to."""
+        names = {
             "HyperBoost": HyperBoost,
             "Boost": HyperBoost,
             "GPU_ACCELERATOR": GPU_ACCELERATOR,
@@ -126,11 +141,60 @@ class HyperExecutor:
             "prange": prange,
         }
         if NUMBA_AVAIL:
-            global_env["njit"] = njit
-            global_env["_hyper_njit"] = safe_njit
-            global_env["jit"] = jit
-            global_env["vectorize"] = vectorize
-            global_env["prange"] = prange
+            names["njit"] = njit
+            names["_hyper_njit"] = safe_njit
+            names["jit"] = jit
+            names["vectorize"] = vectorize
+        return names
+
+    def _import_roots(self) -> List[Path]:
+        """Folders whose modules are optimized when the program imports them."""
+        if self.module_name is None:
+            return [self.script_path.parent]
+        top = self.module_name.split(".", maxsplit=1)[0]
+        spec = sys.modules.get(top)
+        spec = getattr(spec, "__spec__", None) or importlib.util.find_spec(top)
+        locations = getattr(spec, "submodule_search_locations", None)
+        return [Path(p) for p in locations or ()]
+
+    def _start_import_optimizer(self) -> None:
+        if not (self.optimize and self.optimize_imports):
+            return
+        roots = self._import_roots()
+        if not roots:
+            return
+        self.import_optimizer = ImportOptimizer(
+            roots,
+            self._transform,
+            self._runtime_globals(),
+            cache_key=f"jit={self.inject_jit and NUMBA_AVAIL}",
+        )
+        self.import_optimizer.install()
+
+    def _stop_import_optimizer(self) -> None:
+        hook = self.import_optimizer
+        if hook is None:
+            return
+        hook.uninstall()
+        if hook.modules_optimized:
+            s = hook.stats
+            print(
+                f"   Imported modules optimized: {hook.modules_optimized} "
+                f"({s['parallelized_loops']} loops, "
+                f"{s['parallelized_tasks']} tasks, "
+                f"{s['jit_functions']} JIT, "
+                f"{s['vectorized_functions']} vectorized)"
+            )
+
+    def _prepare_globals(self) -> Dict[str, Any]:
+        global_env = {
+            "__name__": "__main__",
+            "__file__": str(self.script_path),
+            "__builtins__": builtins,
+            "__package__": None,
+            "__spec__": None,
+            **self._runtime_globals(),
+        }
         spec = self._module_spec
         if spec is not None:
             global_env["__package__"] = spec.parent
@@ -221,6 +285,7 @@ class HyperExecutor:
         if self.module_name is None:
             sys.path.insert(0, str(self.script_path.parent))
         global_env = self._prepare_globals()
+        self._start_import_optimizer()
         start_time = time.perf_counter()
         exit_code = 0
         try:
@@ -238,6 +303,7 @@ class HyperExecutor:
         elapsed = time.perf_counter() - start_time
         print("=" * 60)
         print(f"\n✅ Execution completed in {elapsed:.3f}s")
+        self._stop_import_optimizer()
         cache_stats = HYPER_CACHE.stats
         if cache_stats["hits"] + cache_stats["misses"] > 0:
             print(

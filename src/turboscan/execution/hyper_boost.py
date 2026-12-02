@@ -83,6 +83,7 @@ from turboscan.analysis.function_analyzer import (
 from turboscan.cache.hyper_cache import HYPER_CACHE
 from turboscan.execution.utils import (
     _clean_for_pickle,
+    _hyperboost_cloudpickle_batch_worker,
     _hyperboost_cloudpickle_worker,
     _hyperboost_worker_execute,
     _is_lru_cache_method,
@@ -205,6 +206,16 @@ class HyperBoost:
 
     BATCH_SIZE = 128
     MIN_PARALLEL_ITEMS = 2
+    # Work estimated below this many seconds finishes faster in-process
+    # than it takes to hand it to a pool of workers.
+    SEQUENTIAL_BUDGET_S = 0.5
+    # Items cheaper than this cost more to send to a worker than to run.
+    MIN_ITEM_COST_S = 1e-4
+    PROBE_TIME_S = 0.005
+    LARGE_PAYLOAD_BYTES = 1 << 20
+    POOL_OVERHEAD_S = 0.1
+    POOL_START_S = 1.0
+    _pool_started = False
     PROCESS_MAX_RETRIES = 3
     PROCESS_RETRY_DELAY = 0.1
     TRANSIENT_ERRORS = (
@@ -740,7 +751,29 @@ class HyperBoost:
 
         prepared_todos = [(idx, prepare_item(item)) for idx, item in todos]
 
-        if use_loky_native or use_cloudpickle_worker:
+        batches: Optional[List[int]] = None
+        if use_loky_native:
+            try:
+                large_func = len(func_bytes) > cls.LARGE_PAYLOAD_BYTES
+                chunk_count = max_workers if large_func else max_workers * 4
+                size = -(-len(prepared_todos) // chunk_count)
+                chunks = [
+                    [item for _, item in prepared_todos[i : i + size]]
+                    for i in range(0, len(prepared_todos), size)
+                ]
+                batches = [len(chunk) for chunk in chunks]
+                work_items = [
+                    serializer.dumps((func, chunk, None, {}))
+                    for chunk in chunks
+                ]
+                worker_func = _hyperboost_cloudpickle_batch_worker
+                if cls.DEBUG:
+                    print(f"  [DEBUG] Pre-serialized {len(work_items)} batches")
+            except Exception as e:
+                if cls.DEBUG:
+                    print(f"  [DEBUG] Pre-serialization failed: {e}")
+                return (False, f"Pre-serialization failed: {type(e).__name__}")
+        elif use_cloudpickle_worker:
             try:
                 work_items = [
                     serializer.dumps((func, item, None, {}))
@@ -766,6 +799,7 @@ class HyperBoost:
         for attempt in range(cls.PROCESS_MAX_RETRIES):
             try:
                 if use_loky_native:
+                    HyperBoost._pool_started = True
                     pool = get_reusable_executor(
                         max_workers=max_workers,
                         timeout=None,
@@ -788,6 +822,17 @@ class HyperBoost:
                         completed[fut_idx] = future.result()
 
                     futures = completed
+                    if batches is not None:
+                        futures = [
+                            blob for batch in completed for blob in batch
+                        ]
+                        if len(futures) != len(todos):
+                            status, data = serializer.loads(futures[0])
+                            raise RuntimeError(
+                                f"{data['type']}: {data['message']}"
+                                if status == "error"
+                                else "Worker returned an incomplete batch"
+                            )
                     if cls.DEBUG:
                         print(f"  [DEBUG] Got {len(futures)} results")
 
@@ -975,6 +1020,59 @@ class HyperBoost:
         return (False, reason)
 
     @classmethod
+    def _run_nested(cls, task: Callable, items: List[Any]) -> List[Any]:
+        """Run in this thread; HyperBoost calls made by the task stay here too."""
+        thread_id = threading.get_ident()
+        with cls._lock:
+            owner = thread_id not in cls._active_threads
+            cls._active_threads.add(thread_id)
+        try:
+            return [task(x) for x in items]
+        finally:
+            if owner:
+                with cls._lock:
+                    cls._active_threads.discard(thread_id)
+
+    @classmethod
+    def _parallel_pays_off(
+        cls, task: Callable, per_item: float, count: int
+    ) -> bool:
+        """Compare the time saved with the cost of shipping the task."""
+        if not CLOUDPICKLE_AVAIL:
+            return True
+        start = time.perf_counter()
+        try:
+            size = len(cloudpickle.dumps(task))
+        except Exception:
+            return True
+        ship_once = time.perf_counter() - start
+        workers = max(1, min(HARDWARE.cpu_count, count))
+        copies = workers if size > cls.LARGE_PAYLOAD_BYTES else workers * 4
+        sequential = per_item * count
+        # Each copy is pickled, written, read and unpickled.
+        parallel = (
+            sequential / workers
+            + 4 * ship_once * min(copies, count)
+            + (cls.POOL_OVERHEAD_S if cls._pool_started else cls.POOL_START_S)
+        )
+        return parallel < sequential
+
+    @classmethod
+    def _probe(
+        cls, task: Callable, items: List[Any]
+    ) -> Tuple[List[Any], List[Any], float]:
+        """Run leading items until the per-item cost is measurable."""
+        done: List[Any] = []
+        start = time.perf_counter()
+        elapsed = 0.0
+        while len(done) < len(items) and (
+            not done or elapsed < cls.PROBE_TIME_S
+        ):
+            done.extend(cls._run_nested(task, [items[len(done)]]))
+            elapsed = time.perf_counter() - start
+        return done, items[len(done) :], elapsed / len(done)
+
+    @classmethod
     def run(
         cls,
         task: Union[Callable, List[Callable]],
@@ -984,6 +1082,7 @@ class HyperBoost:
         use_cache: bool = True,
         force_processes: bool = False,
         min_chunks: Optional[Union[int, str]] = None,
+        _probed: bool = False,
     ) -> List[Any]:
         """
         Run a task on data items in parallel.
@@ -1012,7 +1111,39 @@ class HyperBoost:
             return []
 
         thread_id = threading.get_ident()
-        if thread_id in cls._active_threads:
+        nested = thread_id in cls._active_threads
+        if callable(task) and mp.parent_process() is not None:
+            nested = True
+        if (
+            not nested
+            and not _probed
+            and backend == "auto"
+            and not force_processes
+            and min_chunks is None
+            and callable(task)
+        ):
+            done, rest, per_item = cls._probe(task, items)
+            if (
+                not rest
+                or per_item < cls.MIN_ITEM_COST_S
+                or per_item * len(items) < cls.SEQUENTIAL_BUDGET_S
+                or not cls._parallel_pays_off(task, per_item, len(rest))
+            ):
+                return [*done, *cls._run_nested(task, rest)]
+            return [
+                *done,
+                *cls.run(
+                    task,
+                    rest,
+                    quiet=quiet,
+                    backend=backend,
+                    use_cache=use_cache,
+                    force_processes=force_processes,
+                    min_chunks=min_chunks,
+                    _probed=True,
+                ),
+            ]
+        if nested:
             if isinstance(task, list):
                 current = items
                 for t in task:

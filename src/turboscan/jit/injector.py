@@ -3,6 +3,7 @@
 import ast
 import functools
 import threading
+from typing import List
 
 try:
     from numba import jit, njit, prange, types, vectorize
@@ -14,6 +15,21 @@ except ImportError:
     NUMBA_AVAIL = False
 
 
+try:
+    import numpy as _np
+
+    _FAST_TYPES = (int, float, complex, bool, _np.ndarray, _np.generic)
+except ImportError:
+    _FAST_TYPES = (int, float, complex, bool)
+
+
+def _numba_pays_off(args, kwargs) -> bool:
+    """Numba only speeds up numbers and arrays; lists are converted per call."""
+    return all(isinstance(a, _FAST_TYPES) for a in args) and all(
+        isinstance(v, _FAST_TYPES) for v in kwargs.values()
+    )
+
+
 class SafeJitFunction:
     def __init__(self, func, options) -> None:
         self.py_func = func
@@ -22,10 +38,12 @@ class SafeJitFunction:
         functools.update_wrapper(self, func)
 
     def __call__(self, *args, **kwargs):
-        if not self.fallback:
+        if not self.fallback and _numba_pays_off(args, kwargs):
             try:
                 return self.dispatcher(*args, **kwargs)
-            except NumbaError:
+            except (NumbaError, TypeError):
+                # Numba reports some unsupported argument types, such as
+                # nested lists, as TypeError while compiling.
                 self.fallback = True
         return self.py_func(*args, **kwargs)
 
@@ -317,9 +335,15 @@ class JITInjector:
                 self._process_function(node)
         return tree
 
-    def _process_function(self, node: ast.FunctionDef) -> None:
-        if node.name.startswith(self.SKIP_JIT_PREFIXES):
-            return
+    def njit_candidates(self, tree: ast.AST) -> List[ast.FunctionDef]:
+        """Functions that ``inject`` would compile with njit."""
+        return [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and self._wants_njit(node)
+        ]
+
+    def _has_jit_decorator(self, node: ast.FunctionDef) -> bool:
         for dec in node.decorator_list:
             dec_name = None
             if isinstance(dec, ast.Name):
@@ -334,10 +358,23 @@ class JITInjector:
                 "guvectorize",
                 "cuda_jit",
             ):
-                return
-        if self._is_numba_compatible(node) and (
-            self._has_loops(node) or self._is_math_heavy(node)
-        ):
+                return True
+        return False
+
+    def _wants_njit(self, node: ast.FunctionDef) -> bool:
+        return (
+            not node.name.startswith(self.SKIP_JIT_PREFIXES)
+            and not self._has_jit_decorator(node)
+            and self._is_numba_compatible(node)
+            and (self._has_loops(node) or self._is_math_heavy(node))
+        )
+
+    def _process_function(self, node: ast.FunctionDef) -> None:
+        if node.name.startswith(self.SKIP_JIT_PREFIXES):
+            return
+        if self._has_jit_decorator(node):
+            return
+        if self._wants_njit(node):
             njit_decorator = ast.Name(id="_hyper_njit", ctx=ast.Load())
             use_parallel = not self._has_loop_conditional_assigns(node)
             njit_call = ast.Call(

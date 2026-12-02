@@ -10,7 +10,7 @@ import tempfile
 import threading
 import traceback
 import weakref
-from typing import Any, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     import cloudpickle
@@ -356,7 +356,41 @@ def _hyperboost_cloudpickle_worker(serialized_work: bytes) -> bytes:
     """
     try:
         func, item, _key, kwargs = cloudpickle.loads(serialized_work)
+    except Exception as e:
+        return _cloudpickle_error(e)
+    return _run_cloudpickle_item(func, item, kwargs)
 
+
+def _hyperboost_cloudpickle_batch_worker(
+    serialized_batch: bytes,
+) -> List[bytes]:
+    """
+    Run several items per worker call, so the function is sent only once.
+
+    Args:
+        serialized_batch: Cloudpickle-serialized tuple of (func, items, key, kwargs)
+
+    Returns:
+        One serialized result per item, as ``_hyperboost_cloudpickle_worker``.
+    """
+    try:
+        func, items, _key, kwargs = cloudpickle.loads(serialized_batch)
+    except Exception as e:
+        return [_cloudpickle_error(e)]
+    return [_run_cloudpickle_item(func, item, kwargs) for item in items]
+
+
+def _cloudpickle_error(e: BaseException) -> bytes:
+    error_info = {
+        "type": type(e).__name__,
+        "message": str(e),
+        "traceback": traceback.format_exc(),
+    }
+    return cloudpickle.dumps(("error", error_info))
+
+
+def _run_cloudpickle_item(func: Any, item: Any, kwargs: Dict) -> bytes:
+    try:
         result = func(item, **kwargs) if kwargs else func(item)
 
         success_payload = ("success", result)
@@ -373,12 +407,7 @@ def _hyperboost_cloudpickle_worker(serialized_work: bytes) -> bytes:
         return blob
 
     except Exception as e:
-        error_info = {
-            "type": type(e).__name__,
-            "message": str(e),
-            "traceback": traceback.format_exc(),
-        }
-        return cloudpickle.dumps(("error", error_info))
+        return _cloudpickle_error(e)
 
 
 def _hyperboost_worker_execute(work: Tuple) -> Tuple:

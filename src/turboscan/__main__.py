@@ -59,6 +59,11 @@ def main() -> None:
         "--no-jit", action="store_true", help="Disable JIT injection"
     )
     run_parser.add_argument(
+        "--entry-only",
+        action="store_true",
+        help="Optimize only the entry file, not the project modules it imports",
+    )
+    run_parser.add_argument(
         "--debug", action="store_true", help="Enable Debug Mode"
     )
     run_parser.add_argument(
@@ -150,6 +155,8 @@ def main() -> None:
             "optimize": not args.no_optimize,
             "inject_jit": not args.no_jit,
         }
+        if args.entry_only:
+            options["optimize_imports"] = False
         if args.module is not None:
             if not args.module:
                 run_parser.error("argument -m: expected a module name")

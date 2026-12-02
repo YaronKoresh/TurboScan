@@ -497,7 +497,24 @@ def test_safe_njit_falls_back_for_unsupported_arguments() -> None:
         return p.x * p.x + 1
 
     assert norm(Point(3)) == 10
-    assert norm.fallback is True
+    assert norm.dispatcher.signatures == []
+
+
+@pytest.mark.skipif(not NUMBA_AVAIL, reason="numba is not installed")
+def test_safe_njit_skips_numba_for_lists_but_compiles_arrays() -> None:
+    import numpy as np
+
+    @safe_njit(cache=False)
+    def total(values):
+        acc = 0.0
+        for v in values:
+            acc += v
+        return acc
+
+    assert total([[1.0], [2.0]][0]) == 1.0
+    assert total.dispatcher.signatures == []
+    assert total(np.array([1.0, 2.0])) == 3.0
+    assert len(total.dispatcher.signatures) == 1
 
 
 @pytest.mark.skipif(not NUMBA_AVAIL, reason="numba is not installed")

@@ -13,6 +13,7 @@ Key fixes:
 
 import ast
 import builtins
+import sys
 from typing import Dict, List, Optional, Set, Tuple
 
 try:
@@ -144,6 +145,36 @@ def remove_lru_cache_from_ast(
     return tree, transformer.removed_count
 
 
+_LEGACY_SLICES = sys.version_info < (3, 9)
+
+
+class _IndexUnwrapper(ast.NodeTransformer):
+    """Rewrite Python 3.8 ``ast.Index`` wrappers into the 3.9+ layout."""
+
+    def visit_Index(self, node: ast.AST) -> ast.AST:
+        return self.visit(node.value)
+
+
+class _IndexWrapper(ast.NodeTransformer):
+    """Restore the ``ast.Index`` wrappers that Python 3.8 compile needs."""
+
+    @staticmethod
+    def _wrap(node: ast.AST) -> ast.AST:
+        if isinstance(node, (ast.Slice, ast.ExtSlice, ast.Index)):
+            return node
+        return ast.copy_location(ast.Index(value=node), node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.Subscript:
+        self.generic_visit(node)
+        node.slice = self._wrap(node.slice)
+        return node
+
+    def visit_ExtSlice(self, node: ast.AST) -> ast.AST:
+        self.generic_visit(node)
+        node.dims = [self._wrap(dim) for dim in node.dims]
+        return node
+
+
 class HyperAutoParallelizer(ast.NodeTransformer):
     def __init__(
         self, remove_lru_cache: bool = True, verbose: bool = False
@@ -247,6 +278,9 @@ class HyperAutoParallelizer(ast.NodeTransformer):
         before any other transformations.
         """
 
+        if _LEGACY_SLICES:
+            node = _IndexUnwrapper().visit(node)
+
         if self.remove_lru_cache:
             lru_remover = LRUCacheRemover(verbose=self.verbose)
             node = lru_remover.visit(node)
@@ -271,6 +305,8 @@ class HyperAutoParallelizer(ast.NodeTransformer):
         self._scope_nodes.append(node)
         self.generic_visit(node)
         self._scope_nodes.pop()
+        if _LEGACY_SLICES:
+            node = _IndexWrapper().visit(node)
         return node
 
     def _are_nodes_equal(self, node1: ast.AST, node2: ast.AST) -> bool:

@@ -1,3 +1,4 @@
+import pkgutil
 import sys
 import sysconfig
 from pathlib import Path
@@ -15,12 +16,25 @@ class HyperResolver:
             "_thread",
             "_frozen_importlib",
         }
-        self.stdlib = set(getattr(sys, "stdlib_module_names", set()))
         stdlib_path = sysconfig.get_paths().get("stdlib", "")
         self.stdlib_path = Path(stdlib_path) if stdlib_path else None
+        self.stdlib = set(getattr(sys, "stdlib_module_names", ()))
+        if not self.stdlib:
+            self.stdlib = self._scan_stdlib_toplevel()
         self.site_packages = self._discover_site_packages()
         self._known_external_toplevel: Set[str] = set()
         self._scan_external_toplevel()
+
+    def _scan_stdlib_toplevel(self) -> Set[str]:
+        """List top-level stdlib modules on Python < 3.10."""
+        if self.stdlib_path is None:
+            return set()
+        search = [
+            str(path)
+            for path in (self.stdlib_path, self.stdlib_path / "lib-dynload")
+            if path.is_dir()
+        ]
+        return {info.name for info in pkgutil.iter_modules(search)}
 
     def _discover_site_packages(self) -> List[Path]:
         paths = []

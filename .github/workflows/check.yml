@@ -25,7 +25,12 @@ jobs:
         run: pip install -e ".[dev]"
 
       - name: Execute Checks And Fixes
+        if: matrix.python-version == '3.13'
         run: poe check
+
+      - name: Run Tests
+        if: matrix.python-version != '3.13'
+        run: poe test
 
       - name: Check For Changes
         id: check_changes

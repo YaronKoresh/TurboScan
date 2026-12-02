@@ -587,3 +587,30 @@ class TestVectorizeSelection:
             "def gain(x: float, g: float) -> float:\n    return x * g\n"
         )
         assert decorators["gain"] == ["vectorize"]
+
+
+@pytest.mark.skipif(not NUMBA_AVAIL, reason="numba not installed")
+def test_function_compiled_by_its_own_module_is_left_alone() -> None:
+    code = (
+        "def _compress(src, dst, gain):\n"
+        "    for i in range(src.shape[0]):\n"
+        "        dst[i] = src[i] * gain * 0.5 + 1.0\n"
+        "compress_python = _compress\n"
+        "compress = njit(cache=True)(_compress)\n"
+        "def other(src, dst, gain):\n"
+        "    for i in range(src.shape[0]):\n"
+        "        dst[i] = src[i] * gain * 0.5 + 1.0\n"
+    )
+    tree = parse_module(code)
+    injector = JITInjector()
+    injector.inject(tree)
+    decorated = {
+        node.name: node.decorator_list
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    assert decorated["_compress"] == []
+    assert len(decorated["other"]) == 1
+    assert [n.name for n in injector.njit_candidates(parse_module(code))] == [
+        "other"
+    ]

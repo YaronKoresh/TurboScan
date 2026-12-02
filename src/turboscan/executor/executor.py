@@ -56,6 +56,7 @@ class HyperExecutor:
     ) -> None:
         self.optimize_imports = optimize_imports
         self.import_optimizer: Optional[ImportOptimizer] = None
+        self._entry_optimized = False
         self.module_name: Optional[str] = script_path if as_module else None
         self._module_spec: Any = None
         self._module_code: Any = None
@@ -157,7 +158,8 @@ class HyperExecutor:
         locations = getattr(spec, "submodule_search_locations", None)
         return [Path(p) for p in locations or ()]
 
-    def _start_import_optimizer(self) -> None:
+    def _prepare_import_optimizer(self) -> None:
+        """Optimize the project's modules now, so the results can be shown."""
         if not (self.optimize and self.optimize_imports):
             return
         roots = self._import_roots()
@@ -169,7 +171,49 @@ class HyperExecutor:
             self._runtime_globals(),
             cache_key=f"jit={self.inject_jit and NUMBA_AVAIL}",
         )
-        self.import_optimizer.install()
+        self.import_optimizer.prepare(skip=[self.script_path])
+
+    def _start_import_optimizer(self) -> None:
+        if self.import_optimizer is not None:
+            self.import_optimizer.install()
+
+    def _print_optimization_results(self, entry_optimized: bool) -> None:
+        hook = self.import_optimizer
+        rows = [
+            ("Parallelized Loops", "parallelized_loops"),
+            ("Parallelized Tasks", "parallelized_tasks"),
+            ("JIT Functions", "jit_functions"),
+            ("Vectorized Functions", "vectorized_functions"),
+        ]
+        entry = [
+            str(self.stats[k]) if entry_optimized else "-" for _, k in rows
+        ]
+        project = (
+            [str(hook.project_stats[k]) for _, k in rows] if hook else None
+        )
+        project_title = (
+            f"Project ({hook.project_modules} modules)" if hook else ""
+        )
+        if RICH_AVAIL:
+            table = Table(title="Optimization Results")
+            table.add_column("Metric", style="cyan")
+            table.add_column("Entry file", style="green")
+            if project is not None:
+                table.add_column(project_title, style="green")
+            for i, (label, _) in enumerate(rows):
+                cells = [label, entry[i]]
+                if project is not None:
+                    cells.append(project[i])
+                table.add_row(*cells)
+            console.print(table)
+            return
+        for i, (label, _) in enumerate(rows):
+            line = f"   {label}: {entry[i]}"
+            if project is not None:
+                line += f" (project: {project[i]})"
+            print(line)
+        if hook is not None:
+            print(f"   Project modules optimized: {hook.project_modules}")
 
     def _stop_import_optimizer(self) -> None:
         hook = self.import_optimizer
@@ -179,7 +223,7 @@ class HyperExecutor:
         if hook.modules_optimized:
             s = hook.stats
             print(
-                f"   Imported modules optimized: {hook.modules_optimized} "
+                f"   Optimized modules used: {hook.modules_optimized} "
                 f"({s['parallelized_loops']} loops, "
                 f"{s['parallelized_tasks']} tasks, "
                 f"{s['jit_functions']} JIT, "
@@ -278,8 +322,13 @@ class HyperExecutor:
         compiled_code = self._module_code
         if compiled_code is None:
             compiled_code = self._load_non_source()
+        entry_optimized = compiled_code is None and self.optimize
         if compiled_code is None:
             compiled_code = self._compile_source()
+            entry_optimized = entry_optimized and self._entry_optimized
+        self._prepare_import_optimizer()
+        if self.optimize:
+            self._print_optimization_results(entry_optimized)
         print("\n[Phase 3/3] Executing...")
         print("=" * 60)
         if self.module_name is None:
@@ -321,33 +370,12 @@ class HyperExecutor:
             compiled_code = compile(
                 tree, filename=str(self.script_path), mode="exec"
             )
-            if RICH_AVAIL:
-                table = Table(title="Optimization Results")
-                table.add_column("Metric", style="cyan")
-                table.add_column("Count", style="green")
-                table.add_row(
-                    "Parallelized Loops", str(self.stats["parallelized_loops"])
-                )
-                table.add_row(
-                    "Parallelized Tasks", str(self.stats["parallelized_tasks"])
-                )
-                table.add_row("JIT Functions", str(self.stats["jit_functions"]))
-                table.add_row(
-                    "Vectorized Functions",
-                    str(self.stats["vectorized_functions"]),
-                )
-                console.print(table)
-            else:
-                print(
-                    f"   Parallelized: {self.stats['parallelized_loops']} loops, {self.stats['parallelized_tasks']} tasks"
-                )
-                print(
-                    f"   JIT: {self.stats['jit_functions']} functions, {self.stats['vectorized_functions']} vectorized"
-                )
+            self._entry_optimized = self.optimize
         except SyntaxError as e:
             print(f"Syntax error at line {e.lineno}: {e.msg}")
             sys.exit(1)
         except Exception as e:
+            self._entry_optimized = False
             print(f"⚠️  Optimization failed ({e}). Running unoptimized.")
             compiled_code = compile(
                 source_code, filename=str(self.script_path), mode="exec"

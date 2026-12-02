@@ -29,3 +29,19 @@ that uses ALL available system resources for lightning-fast Python execution.
 - Use HyperBoost.analyze_function(fn) to see why a function runs
   with processes vs threads
 - force_processes=True bypasses automatic detection when you KNOW better
+
+## Usage
+
+Use `turboscan` wherever you would use `python`:
+
+```bash
+turboscan app.py --input song.wav     # run a script
+turboscan mypackage --input song.wav  # run a package or module, like python -m
+turboscan --audit mypackage           # audit the project first
+turboscan audit .                     # only audit
+turboscan info                        # show detected hardware
+```
+
+The project's own modules are optimized while they are imported.
+Use `--entry-only` to optimize only the file you run, or `--no-jit` and
+`--no-optimize` to turn optimizations off.

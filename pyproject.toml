@@ -57,6 +57,9 @@ dev = [
     "build"
 ]
 
+[project.scripts]
+turboscan = "turboscan.__main__:main"
+
 [project.urls]
 Homepage = "https://github.com/YaronKoresh/TurboScan"
 Repository = "https://github.com/YaronKoresh/TurboScan"

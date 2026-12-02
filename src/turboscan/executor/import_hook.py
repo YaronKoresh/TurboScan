@@ -11,7 +11,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-CACHE_FORMAT = 1
+CACHE_FORMAT = 2
+PREPARE_LIMIT = 5000
 SKIPPED_DIRS = frozenset(
     {
         "site-packages",
@@ -91,6 +92,8 @@ class ImportOptimizer(importlib.abc.MetaPathFinder):
         )
         self.modules_optimized = 0
         self.stats: Dict[str, int] = dict.fromkeys(STATS_KEYS, 0)
+        self.project_modules = 0
+        self.project_stats: Dict[str, int] = dict.fromkeys(STATS_KEYS, 0)
 
     def install(self) -> None:
         if self not in sys.meta_path:
@@ -125,22 +128,62 @@ class ImportOptimizer(importlib.abc.MetaPathFinder):
         spec.loader = OptimizingLoader(fullname, spec.origin, self)
         return spec
 
+    def prepare(self, skip: Iterable[Path] = ()) -> None:
+        """
+        Optimize every project module ahead of time and count the changes.
+
+        Results land in the cache, so the imports that follow are fast.
+        """
+        skipped = {Path(p).resolve() for p in skip}
+        for path in self._project_files():
+            if path in skipped:
+                continue
+            try:
+                _, stats = self._code_and_stats(path.read_bytes(), str(path))
+            except (OSError, SyntaxError, ValueError):
+                continue
+            if any(stats.values()):
+                self.project_modules += 1
+                for key in STATS_KEYS:
+                    self.project_stats[key] += stats.get(key, 0)
+
+    def _project_files(self) -> List[Path]:
+        files: List[Path] = []
+        for root in self.roots:
+            for folder, dirs, names in os.walk(root):
+                dirs[:] = sorted(
+                    d
+                    for d in dirs
+                    if d not in SKIPPED_DIRS and not d.startswith(".")
+                )
+                for name in sorted(names):
+                    if name.endswith(".py"):
+                        files.append(Path(folder, name).resolve())
+                        if len(files) >= PREPARE_LIMIT:
+                            return files
+        return files
+
     def compile_module(self, source: bytes, path: str) -> Any:
+        code, stats = self._code_and_stats(source, str(Path(path).resolve()))
+        if any(stats.values()):
+            self.modules_optimized += 1
+            for key in STATS_KEYS:
+                self.stats[key] += stats.get(key, 0)
+        return code
+
+    def _code_and_stats(
+        self, source: bytes, path: str
+    ) -> Tuple[Any, Dict[str, int]]:
         digest = hashlib.sha256(
             self._cache_key.encode() + b"\0" + path.encode() + b"\0" + source
         ).hexdigest()
         cache_file = self._cache_dir / f"{digest}.bin"
         cached = self._read_cache(cache_file)
         if cached is not None:
-            code, stats = cached
-        else:
-            code, stats = self._build(source, path)
-            self._write_cache(cache_file, code, stats)
-        if any(stats.values()):
-            self.modules_optimized += 1
-            for key in STATS_KEYS:
-                self.stats[key] += stats.get(key, 0)
-        return code
+            return cached
+        code, stats = self._build(source, path)
+        self._write_cache(cache_file, code, stats)
+        return code, stats
 
     def _build(self, source: bytes, path: str) -> Tuple[Any, Dict[str, int]]:
         tree = ast.parse(source, filename=path)

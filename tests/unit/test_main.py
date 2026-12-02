@@ -1,4 +1,5 @@
 import sys
+from pathlib import Path
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
@@ -172,18 +173,27 @@ class TestHelpExamples:
     def _example_commands():
         from turboscan.__main__ import HELP_EXAMPLES
 
-        prefix = "python -m turboscan "
+        prefix = "turboscan "
         commands = []
-        for line in HELP_EXAMPLES.splitlines():
+        for line in HELP_EXAMPLES.format(prog="turboscan").splitlines():
             line = line.strip()
             if line.startswith(prefix):
                 text = line[len(prefix) :]
                 commands.append(text.split("  ", 1)[0].split())
         return commands
 
-    def test_every_run_example_does_what_its_description_says(self) -> None:
-        run_examples = [c for c in self._example_commands() if c[0] == "run"]
-        assert len(run_examples) == 4
+    def test_every_run_example_does_what_its_description_says(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "script.py").write_text("", encoding="utf-8")
+        (tmp_path / "mypkg").mkdir()
+        (tmp_path / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+        (tmp_path / "mypkg" / "__main__.py").write_text("", encoding="utf-8")
+        run_examples = [
+            c for c in self._example_commands() if c[0] not in ("audit", "info")
+        ]
+        assert len(run_examples) == 6
 
         for command in run_examples:
             with patch.object(sys, "argv", ["turboscan", *command]), patch(
@@ -193,12 +203,16 @@ class TestHelpExamples:
                 script_argv = list(sys.argv)
 
             _, kwargs = mock_exec_cls.call_args
-            expect_fast = "--fast" in command
-            assert kwargs["audit_first"] is (not expect_fast), command
-            target = "mypkg" if "-m" in command else "script.py"
+            short_form = command[0] != "run"
+            if short_form:
+                expect_audit = "--audit" in command
+            else:
+                expect_audit = "--fast" not in command
+            assert kwargs["audit_first"] is expect_audit, command
+            target = "mypkg" if "mypkg" in command else "script.py"
             target_index = command.index(target)
             assert script_argv == [target, *command[target_index + 1 :]]
-            assert kwargs.get("as_module", False) is ("-m" in command)
+            assert kwargs.get("as_module", False) is (target == "mypkg")
 
     def test_help_text_names_the_real_entry_point(self, capsys) -> None:
         with patch.object(sys, "argv", ["turboscan", "--help"]), pytest.raises(
@@ -206,9 +220,15 @@ class TestHelpExamples:
         ):
             main()
         out = capsys.readouterr().out
-        assert "turboscan.py" not in out
-        assert "python -m turboscan run --fast script.py" in out
-        assert "is passed to it unchanged" in out
+        assert "usage: turboscan" in out
+        assert "turboscan run --fast script.py" in out
+        assert "{prog}" not in out
+
+    def test_python_dash_m_shows_python_dash_m(self, capsys) -> None:
+        argv = ["/x/turboscan/__main__.py", "--help"]
+        with patch.object(sys, "argv", argv), pytest.raises(SystemExit):
+            main()
+        assert "usage: python -m turboscan" in capsys.readouterr().out
 
     def test_options_after_the_script_belong_to_the_script(self) -> None:
         with patch.object(
@@ -219,6 +239,63 @@ class TestHelpExamples:
 
         assert mock_exec_cls.call_args.kwargs["audit_first"] is True
         assert script_argv == ["script.py", "--fast"]
+
+
+class TestShortForm:
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "app.py").write_text("", encoding="utf-8")
+        pkg = tmp_path / "shortpkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "__main__.py").write_text("", encoding="utf-8")
+        tool = tmp_path / "tool-dir"
+        tool.mkdir()
+        (tool / "__main__.py").write_text("", encoding="utf-8")
+        return tmp_path
+
+    def _run(self, *args):
+        with patch.object(sys, "argv", ["turboscan", *args]), patch(
+            "turboscan.__main__.HyperExecutor"
+        ) as mock_exec_cls:
+            main()
+            return mock_exec_cls.call_args, list(sys.argv)
+
+    def test_script_runs_without_audit(self, project) -> None:
+        (args, kwargs), argv = self._run("app.py", "--fast", "x")
+        assert args == ("app.py",)
+        assert kwargs["audit_first"] is False
+        assert "as_module" not in kwargs
+        assert argv == ["app.py", "--fast", "x"]
+
+    def test_package_name_runs_as_module(self, project) -> None:
+        (args, kwargs), argv = self._run("shortpkg", "a")
+        assert args == ("shortpkg",)
+        assert kwargs["as_module"] is True
+        assert argv == ["shortpkg", "a"]
+
+    def test_folder_with_main_runs_its_main(self, project) -> None:
+        (args, kwargs), _ = self._run("tool-dir")
+        assert args == (str(Path("tool-dir") / "__main__.py"),)
+        assert "as_module" not in kwargs
+
+    def test_options_before_target_apply(self, project) -> None:
+        (_, kwargs), _ = self._run("--audit", "--no-jit", "shortpkg")
+        assert kwargs["audit_first"] is True
+        assert kwargs["inject_jit"] is False
+
+    def test_unknown_target_is_left_to_the_executor(self, project) -> None:
+        (args, kwargs), _ = self._run("nosuchthing")
+        assert args == ("nosuchthing",)
+        assert "as_module" not in kwargs
+
+    def test_subcommands_still_win(self, project) -> None:
+        with patch.object(sys, "argv", ["turboscan", "info"]), patch(
+            "turboscan.__main__.HyperExecutor"
+        ) as mock_exec_cls:
+            main()
+        mock_exec_cls.assert_not_called()
 
 
 class TestRunModule:

@@ -166,3 +166,55 @@ class TestExecutorIntegration:
         executor = self._run(project, monkeypatch, optimize_imports=False)
         assert "[5]" in capsys.readouterr().out
         assert executor.import_optimizer is None
+
+
+def test_prepare_counts_project_modules_ahead_of_time(
+    project, tmp_path_factory
+) -> None:
+    hook = _hook(project, tmp_path_factory)
+    hook.prepare(skip=[project / "hookpkg" / "__init__.py"])
+    assert hook.project_modules == 1
+    assert hook.project_stats["parallelized_loops"] == 1
+    assert hook.modules_optimized == 0
+
+
+def test_prepare_fills_the_cache_used_by_imports(
+    project, tmp_path_factory
+) -> None:
+    cache_dir = tmp_path_factory.mktemp("cache")
+    calls = []
+
+    def optimize(tree):
+        calls.append(1)
+        return _mark_optimized(tree)
+
+    hook = ImportOptimizer(
+        [project / "hookpkg"], optimize, {}, cache_dir=cache_dir
+    )
+    hook.prepare()
+    built = len(calls)
+    hook.install()
+    try:
+        module = importlib.import_module("hookpkg.kernels")
+    finally:
+        hook.uninstall()
+    assert module.OPTIMIZED is True
+    assert built == 2
+    assert len(calls) == built
+
+
+def test_results_table_shows_project_totals(
+    project, monkeypatch, capsys
+) -> None:
+    script = project / "main.py"
+    script.write_text(
+        "from hookpkg.kernels import scale\nprint(scale([1], 5))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", [str(script)])
+    executor = HyperExecutor(str(script), audit_first=False)
+    with patch("turboscan.executor.executor.RICH_AVAIL", False):
+        executor.execute()
+    out = capsys.readouterr().out
+    assert "Project modules optimized:" in out
+    assert "(project: " in out

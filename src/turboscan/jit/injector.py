@@ -3,7 +3,7 @@
 import ast
 import functools
 import threading
-from typing import List
+from typing import List, Set
 
 try:
     from numba import jit, njit, prange, types, vectorize
@@ -352,18 +352,46 @@ class JITInjector:
         return self._is_numba_compatible(node)
 
     def inject(self, tree: ast.Module) -> ast.Module:
+        value_refs = self._names_used_as_values(tree)
         for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef):
+            if (
+                isinstance(node, ast.FunctionDef)
+                and node.name not in value_refs
+            ):
                 self._process_function(node)
         return tree
 
     def njit_candidates(self, tree: ast.AST) -> List[ast.FunctionDef]:
         """Functions that ``inject`` would compile with njit."""
+        value_refs = self._names_used_as_values(tree)
         return [
             node
             for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and self._wants_njit(node)
+            if isinstance(node, ast.FunctionDef)
+            and node.name not in value_refs
+            and self._wants_njit(node)
         ]
+
+    @staticmethod
+    def _names_used_as_values(tree: ast.AST) -> Set[str]:
+        """
+        Names read other than as a call, like ``njit(...)(f)`` or ``g = f``.
+
+        Such a function may be compiled by its own code or must stay plain
+        Python, and numba rejects a function that is already wrapped.
+        """
+        called = {
+            id(node.func)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        return {
+            node.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and id(node) not in called
+        }
 
     def _has_jit_decorator(self, node: ast.FunctionDef) -> bool:
         for dec in node.decorator_list:

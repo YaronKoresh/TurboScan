@@ -1,6 +1,9 @@
 import argparse
+import importlib.util
+import os
 import sys
 from pathlib import Path
+from typing import List, Optional, Tuple
 
 from turboscan import (
     GPU_AVAIL,
@@ -18,26 +21,83 @@ from turboscan import (
 if RICH_AVAIL:
     from rich.table import Table
 
+SUBCOMMANDS = frozenset({"run", "audit", "info"})
+
 HELP_EXAMPLES = """
 Examples:
-  python -m turboscan run script.py          Run with full optimization
-  python -m turboscan run --fast script.py   Skip audit for faster startup
-  python -m turboscan run script.py a b      Pass a and b to the script
-  python -m turboscan run -m mypkg a b       Run module mypkg like python -m
-  python -m turboscan audit .                Audit current directory
-  python -m turboscan audit /path/to/project Audit specific project
+  {prog} script.py a b              Run script.py with arguments a and b
+  {prog} mypkg a b                  Run package or module mypkg, like python -m
+  {prog} --audit mypkg              Audit the project first, then run it
+  {prog} run script.py              Audit the project, then run script.py
+  {prog} run --fast script.py       Run script.py without the audit
+  {prog} run -m mypkg a b           Audit, then run module mypkg like python -m
+  {prog} audit .                    Audit the current directory
+  {prog} audit /path/to/project     Audit a specific project
 
-Options of run must come before the script or -m. Everything after the
-script, or after the module name, is passed to it unchanged.
+The short form ({prog} TARGET) runs a script, a folder with __main__.py
+or an importable package or module, without the audit. Options must come
+before the target. Everything after the target is passed to it unchanged.
 """
 
 
-def main() -> None:
+def _prog_name() -> str:
+    """'turboscan' for the installed command, else 'python -m turboscan'."""
+    launcher = (
+        Path(sys.argv[0]).stem.lower() if sys.argv and sys.argv[0] else ""
+    )
+    return "turboscan" if launcher == "turboscan" else "python -m turboscan"
+
+
+def _looks_like_module(name: str) -> bool:
+    return not name.endswith((".py", ".pyw", ".pyc", ".pyz")) and all(
+        part.isidentifier() for part in name.split(".")
+    )
+
+
+def _resolve_target(name: str) -> Tuple[str, bool]:
+    """
+    Return (target, as_module) for a script, folder or module name.
+
+    An importable name runs like ``python -m``, so packages keep their
+    relative imports; other folders run their ``__main__.py``.
+    """
+    if _looks_like_module(name) and not Path(name).is_file():
+        sys.path.insert(0, os.getcwd())
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            spec = None
+        finally:
+            sys.path.pop(0)
+        if spec is not None:
+            return name, True
+    path = Path(name)
+    if path.is_dir() and (path / "__main__.py").is_file():
+        return str(path / "__main__.py"), False
+    return name, False
+
+
+def _expand_short_form(argv: List[str]) -> Tuple[List[str], bool]:
+    """Treat ``turboscan TARGET ...`` as ``turboscan run TARGET ...``."""
+    if not argv or argv[0] in SUBCOMMANDS or argv[0] in ("-h", "--help"):
+        return argv, False
+    return ["run", *argv], True
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    prog = _prog_name()
+    argv, short_form = _expand_short_form(
+        list(sys.argv[1:] if argv is None else argv)
+    )
     parser = argparse.ArgumentParser(
-        prog="python -m turboscan",
+        prog=prog,
+        usage=(
+            f"{prog} [options] (script | folder | package) [args ...]\n"
+            f"       {prog} {{run,audit,info}} ..."
+        ),
         description="TurboScan - Maximum Performance Python Execution",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=HELP_EXAMPLES,
+        epilog=HELP_EXAMPLES.format(prog=prog),
     )
     subparsers = parser.add_subparsers(dest="command")
     run_parser = subparsers.add_parser(
@@ -51,6 +111,11 @@ def main() -> None:
     )
     run_parser.add_argument(
         "--fast", action="store_true", help="Skip audit for faster startup"
+    )
+    run_parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="Audit the project before running (the run command always does)",
     )
     run_parser.add_argument(
         "--no-optimize", action="store_true", help="Disable AST optimization"
@@ -100,8 +165,8 @@ def main() -> None:
         "--no-unused", action="store_true", help="Skip unused import check"
     )
     subparsers.add_parser("info", help="Show system information")
-    args = parser.parse_args()
-    if args.command == "info" or (args.command is None and len(sys.argv) == 1):
+    args = parser.parse_args(argv)
+    if args.command == "info" or (args.command is None and not argv):
         if RICH_AVAIL:
             table = Table(title="TurboScan - System Info")
             table.add_column("Component", style="cyan")
@@ -150,8 +215,9 @@ def main() -> None:
     elif args.command == "run":
         if args.debug:
             HyperBoost.set_debug(True)
+        audit_first = args.audit if short_form else not args.fast
         options = {
-            "audit_first": not args.fast,
+            "audit_first": audit_first,
             "optimize": not args.no_optimize,
             "inject_jit": not args.no_jit,
         }
@@ -166,8 +232,12 @@ def main() -> None:
         elif args.script is None:
             run_parser.error("a script or -m module is required")
         else:
-            sys.argv = [args.script, *args.script_args]
-            executor = HyperExecutor(args.script, **options)
+            target, as_module = _resolve_target(args.script)
+            sys.argv = [target, *args.script_args]
+            if as_module:
+                executor = HyperExecutor(target, as_module=True, **options)
+            else:
+                executor = HyperExecutor(target, **options)
         executor.execute()
     else:
         parser.print_help()

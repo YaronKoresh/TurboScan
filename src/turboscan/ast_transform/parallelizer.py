@@ -1489,7 +1489,6 @@ class HyperAutoParallelizer(ast.NodeTransformer):
             start_arg = node.iter.args[0]
             if (
                 (isinstance(start_arg, ast.Constant) and start_arg.value != 0)
-                or (isinstance(start_arg, ast.Num) and start_arg.n != 0)
                 or isinstance(start_arg, ast.Name)
             ):
                 has_offset = True

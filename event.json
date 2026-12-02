@@ -1,0 +1,1 @@
+{"action":"closed","number":8,"pull_request":{"number":8,"title":"Fix parallelized loops and update repository automation","user":{"login":"YaronKoresh"},"head":{"ref":"fix/loops-and-automation","sha":"b439c7acd7abea1523bd9ef395d01c5ca27fb8d2"},"merged":true}}

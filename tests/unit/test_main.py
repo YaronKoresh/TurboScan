@@ -183,7 +183,7 @@ class TestHelpExamples:
 
     def test_every_run_example_does_what_its_description_says(self) -> None:
         run_examples = [c for c in self._example_commands() if c[0] == "run"]
-        assert len(run_examples) == 3
+        assert len(run_examples) == 4
 
         for command in run_examples:
             with patch.object(sys, "argv", ["turboscan", *command]), patch(
@@ -195,8 +195,10 @@ class TestHelpExamples:
             _, kwargs = mock_exec_cls.call_args
             expect_fast = "--fast" in command
             assert kwargs["audit_first"] is (not expect_fast), command
-            script_index = command.index("script.py")
-            assert script_argv == ["script.py", *command[script_index + 1 :]]
+            target = "mypkg" if "-m" in command else "script.py"
+            target_index = command.index(target)
+            assert script_argv == [target, *command[target_index + 1 :]]
+            assert kwargs.get("as_module", False) is ("-m" in command)
 
     def test_help_text_names_the_real_entry_point(self, capsys) -> None:
         with patch.object(sys, "argv", ["turboscan", "--help"]), pytest.raises(
@@ -206,7 +208,7 @@ class TestHelpExamples:
         out = capsys.readouterr().out
         assert "turboscan.py" not in out
         assert "python -m turboscan run --fast script.py" in out
-        assert "passed to the script unchanged" in out
+        assert "is passed to it unchanged" in out
 
     def test_options_after_the_script_belong_to_the_script(self) -> None:
         with patch.object(
@@ -217,3 +219,36 @@ class TestHelpExamples:
 
         assert mock_exec_cls.call_args.kwargs["audit_first"] is True
         assert script_argv == ["script.py", "--fast"]
+
+
+class TestRunModule:
+    def test_module_and_its_arguments_are_passed_through(self) -> None:
+        cmd = ["turboscan", "run", "--fast", "-m", "mypkg", "--verbose", "a"]
+        with patch.object(sys, "argv", cmd), patch(
+            "turboscan.__main__.HyperExecutor"
+        ) as mock_exec_cls:
+            main()
+            assert sys.argv == ["mypkg", "--verbose", "a"]
+        mock_exec_cls.assert_called_with(
+            "mypkg",
+            as_module=True,
+            audit_first=False,
+            optimize=True,
+            inject_jit=True,
+        )
+
+    def test_missing_module_name_is_an_error(self) -> None:
+        with patch.object(sys, "argv", ["turboscan", "run", "-m"]), patch(
+            "turboscan.__main__.HyperExecutor"
+        ) as mock_exec_cls, pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        mock_exec_cls.assert_not_called()
+
+    def test_missing_script_and_module_is_an_error(self) -> None:
+        with patch.object(sys, "argv", ["turboscan", "run"]), patch(
+            "turboscan.__main__.HyperExecutor"
+        ) as mock_exec_cls, pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2
+        mock_exec_cls.assert_not_called()

@@ -4,11 +4,12 @@ import ast
 import builtins
 import importlib.util
 import marshal
+import os
 import sys
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 try:
     from rich.console import Console
@@ -49,8 +50,12 @@ class HyperExecutor:
         audit_first: bool = True,
         optimize: bool = True,
         inject_jit: bool = True,
+        as_module: bool = False,
     ) -> None:
-        self.script_path = Path(script_path).resolve()
+        self.module_name: Optional[str] = script_path if as_module else None
+        self._module_spec: Any = None
+        self._module_code: Any = None
+        self.script_path = Path() if as_module else Path(script_path).resolve()
         self.audit_first = audit_first
         self.optimize = optimize
         self.inject_jit = inject_jit
@@ -111,6 +116,8 @@ class HyperExecutor:
             "__name__": "__main__",
             "__file__": str(self.script_path),
             "__builtins__": builtins,
+            "__package__": None,
+            "__spec__": None,
             "HyperBoost": HyperBoost,
             "Boost": HyperBoost,
             "GPU_ACCELERATOR": GPU_ACCELERATOR,
@@ -124,9 +131,44 @@ class HyperExecutor:
             global_env["jit"] = jit
             global_env["vectorize"] = vectorize
             global_env["prange"] = prange
+        spec = self._module_spec
+        if spec is not None:
+            global_env["__package__"] = spec.parent
+            global_env["__spec__"] = spec
+            global_env["__loader__"] = spec.loader
+            global_env["__file__"] = spec.origin
         return global_env
 
-    def execute(self) -> None:
+    def _resolve_module(self) -> None:
+        """Find the module the way ``python -m`` does and use its file."""
+        name = self.module_name
+        sys.path.insert(0, os.getcwd())
+        try:
+            spec = importlib.util.find_spec(name)
+            if spec is not None and spec.submodule_search_locations is not None:
+                spec = importlib.util.find_spec(f"{name}.__main__")
+                if spec is None:
+                    print(
+                        f"Error: '{name}' is a package and cannot be directly executed."
+                    )
+                    sys.exit(1)
+        except (ImportError, ValueError) as e:
+            print(f"Error: Cannot find module '{name}': {e}")
+            sys.exit(1)
+        if spec is None or spec.loader is None or not spec.origin:
+            print(f"Error: No module named '{name}'.")
+            sys.exit(1)
+        self._module_spec = spec
+        self.script_path = Path(spec.origin).resolve()
+        if not self.script_path.is_file():
+            try:
+                self._module_code = spec.loader.get_code(spec.name)
+            except Exception as e:
+                print(f"Error: Cannot load module '{name}': {e}")
+                sys.exit(1)
+        sys.argv[0] = spec.origin
+
+    def _check_script_file(self) -> None:
         if not self.script_path.exists():
             print(f"Error: File '{self.script_path}' not found.")
             sys.exit(1)
@@ -139,11 +181,18 @@ class HyperExecutor:
         except OSError as e:
             print(f"Error: Cannot read '{self.script_path}': {e.strerror or e}")
             sys.exit(1)
+
+    def execute(self) -> None:
+        if self.module_name is not None:
+            self._resolve_module()
+        if self._module_code is None:
+            self._check_script_file()
+        display_name = self.module_name or self.script_path.name
         if RICH_AVAIL:
             serializer = "cloudpickle" if CLOUDPICKLE_AVAIL else "pickle"
             console.print(
                 Panel(
-                    f"[bold green]⚡ TurboScan HYPER Execution[/bold green]\n[dim]Script: {self.script_path.name}[/dim]\n[dim]CPUs: {HARDWARE.cpu_count} | GPUs: {GPU_COUNT}[/dim]\n[dim]Serializer: {serializer}[/dim]",
+                    f"[bold green]⚡ TurboScan HYPER Execution[/bold green]\n[dim]Script: {display_name}[/dim]\n[dim]CPUs: {HARDWARE.cpu_count} | GPUs: {GPU_COUNT}[/dim]\n[dim]Serializer: {serializer}[/dim]",
                     border_style="green",
                 )
             )
@@ -153,7 +202,7 @@ class HyperExecutor:
                 if CLOUDPICKLE_AVAIL
                 else "pickle (consider: pip install cloudpickle)"
             )
-            print(f"⚡ TurboScan HYPER: Executing {self.script_path.name}")
+            print(f"⚡ TurboScan HYPER: Executing {display_name}")
             print(f"   CPUs: {HARDWARE.cpu_count} | GPUs: {GPU_COUNT}")
             print(f"   Serializer: {serializer}")
         if self.audit_first:
@@ -162,12 +211,15 @@ class HyperExecutor:
                 print("Execution aborted.")
                 sys.exit(1)
         print("\n[Phase 2/3] Optimizing code...")
-        compiled_code = self._load_non_source()
+        compiled_code = self._module_code
+        if compiled_code is None:
+            compiled_code = self._load_non_source()
         if compiled_code is None:
             compiled_code = self._compile_source()
         print("\n[Phase 3/3] Executing...")
         print("=" * 60)
-        sys.path.insert(0, str(self.script_path.parent))
+        if self.module_name is None:
+            sys.path.insert(0, str(self.script_path.parent))
         global_env = self._prepare_globals()
         start_time = time.perf_counter()
         exit_code = 0

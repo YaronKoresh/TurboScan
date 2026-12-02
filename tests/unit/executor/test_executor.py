@@ -1,4 +1,5 @@
 import py_compile
+import sys
 import zipfile
 from unittest.mock import patch
 
@@ -176,3 +177,57 @@ class TestNonUtf8Targets:
         )
         self._execute(script)
         assert "שלום" in capsys.readouterr().out
+
+
+class TestRunModule:
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        pkg = tmp_path / "demo_turbo_pkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "helper.py").write_text("VALUE = 42\n", encoding="utf-8")
+        (pkg / "__main__.py").write_text(
+            "import sys\n"
+            "from .helper import VALUE\n"
+            "print('pkg', __name__, __package__, VALUE, sys.argv[1:])\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "demo_turbo_mod.py").write_text(
+            "print('mod', __name__, __package__)\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        monkeypatch.setattr(sys, "argv", ["placeholder", "x", "y"])
+        yield tmp_path
+        for name in list(sys.modules):
+            if name.startswith(("demo_turbo_pkg", "demo_turbo_mod")):
+                del sys.modules[name]
+
+    def _execute(self, name) -> None:
+        with patch("turboscan.executor.executor.RICH_AVAIL", False):
+            HyperExecutor(name, audit_first=False, as_module=True).execute()
+
+    def test_package_runs_its_main_with_relative_imports(
+        self, project, capsys
+    ) -> None:
+        self._execute("demo_turbo_pkg")
+        out = capsys.readouterr().out
+        assert "pkg __main__ demo_turbo_pkg 42 ['x', 'y']" in out
+        assert sys.argv[0] == str(project / "demo_turbo_pkg" / "__main__.py")
+
+    def test_plain_module_runs_as_main(self, project, capsys) -> None:
+        self._execute("demo_turbo_mod")
+        assert "mod __main__ " in capsys.readouterr().out
+
+    def test_unknown_module_is_rejected(self, project, capsys) -> None:
+        with pytest.raises(SystemExit) as excinfo:
+            self._execute("demo_turbo_missing")
+        assert excinfo.value.code == 1
+        assert "No module named 'demo_turbo_missing'" in capsys.readouterr().out
+
+    def test_package_without_main_is_rejected(self, project, capsys) -> None:
+        (project / "demo_turbo_pkg" / "__main__.py").unlink()
+        with pytest.raises(SystemExit) as excinfo:
+            self._execute("demo_turbo_pkg")
+        assert excinfo.value.code == 1
+        assert "cannot be directly executed" in capsys.readouterr().out

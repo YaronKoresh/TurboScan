@@ -578,3 +578,71 @@ print(a, b, c)
         """
         errors, _ = self.validate_code(validator, code)
         assert len(errors) == 0
+
+
+class TestOptionalImports:
+    @pytest.fixture
+    def validator(self):
+        registry = MagicMock(spec=HyperRegistry)
+        registry.files_map = {}
+        registry.modules = {}
+        resolver = MagicMock(spec=HyperResolver)
+        resolver.resolvable.side_effect = lambda name: (
+            not name.startswith("missing")
+        )
+        resolver.is_internal_root.return_value = False
+        resolver.is_external_or_stdlib.return_value = False
+        return HyperValidator(
+            registry=registry,
+            current_file=Path("mod.py"),
+            resolver=resolver,
+        )
+
+    def _validate(self, validator, code):
+        validator.visit(ast.parse(code))
+        return validator
+
+    def test_future_import_is_never_unused(self, validator) -> None:
+        v = self._validate(validator, "from __future__ import annotations\n")
+        assert v.get_unused_imports() == []
+        assert v.errors == []
+
+    def test_lazy_import_of_missing_module_is_optional(self, validator) -> None:
+        v = self._validate(
+            validator,
+            "def make(bpm):\n"
+            "    from missing_link import Link\n"
+            "    return Link(bpm)\n",
+        )
+        assert v.errors == []
+        assert v.warnings == []
+
+    def test_guarded_import_of_missing_module_is_optional(
+        self, validator
+    ) -> None:
+        v = self._validate(
+            validator,
+            "try:\n"
+            "    import missing_gpu as cp\n"
+            "except ImportError:\n"
+            "    cp = None\n"
+            "print(cp)\n",
+        )
+        assert v.errors == []
+        assert v.warnings == []
+
+    def test_top_level_missing_module_still_warns(self, validator) -> None:
+        v = self._validate(
+            validator, "from missing_dep import thing\nprint(thing)\n"
+        )
+        assert v.errors == []
+        assert v.warnings == [(1, "Module 'missing_dep' not found")]
+
+    def test_unrelated_try_does_not_hide_missing_module(
+        self, validator
+    ) -> None:
+        v = self._validate(
+            validator,
+            "try:\n    import missing_dep\nexcept KeyError:\n    pass\n",
+        )
+        assert v.warnings == [(2, "Module 'missing_dep' not found")]

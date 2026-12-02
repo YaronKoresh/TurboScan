@@ -527,3 +527,46 @@ def test_safe_njit_propagates_runtime_errors() -> None:
     with pytest.raises(ZeroDivisionError):
         divide(1, 0)
     assert divide.fallback is False
+
+
+@pytest.mark.skipif(not NUMBA_AVAIL, reason="numba not installed")
+class TestVectorizeSelection:
+    def _decorators(self, code):
+        tree = parse_module(code)
+        JITInjector().inject(tree)
+        return {
+            node.name: [
+                (d.func if isinstance(d, ast.Call) else d).id
+                for d in node.decorator_list
+            ]
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+
+    def test_function_without_arguments_is_not_vectorized(self) -> None:
+        decorators = self._decorators(
+            "def register_exit_cleanup():\n"
+            "    from korshmer.audio.io import register_temp_cleanup\n"
+            "    register_temp_cleanup()\n"
+        )
+        assert decorators["register_exit_cleanup"] == []
+
+    def test_function_with_import_is_not_compiled(self) -> None:
+        decorators = self._decorators(
+            "def scaled(x: float) -> float:\n"
+            "    import math\n"
+            "    return math.sqrt(x) * 2\n"
+        )
+        assert decorators["scaled"] == []
+
+    def test_function_without_return_value_is_not_vectorized(self) -> None:
+        decorators = self._decorators(
+            "def ping(x: float):\n    notify(x + 1)\n"
+        )
+        assert decorators["ping"] == []
+
+    def test_typed_scalar_function_is_still_vectorized(self) -> None:
+        decorators = self._decorators(
+            "def gain(x: float, g: float) -> float:\n    return x * g\n"
+        )
+        assert decorators["gain"] == ["vectorize"]

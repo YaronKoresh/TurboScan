@@ -1,4 +1,5 @@
 from typing import NoReturn
+from unittest.mock import patch
 
 import pytest
 
@@ -949,3 +950,59 @@ def test_task_pipeline_runs_stages_in_the_worker_pool() -> None:
 
     assert results == [(i + 1) * 2 for i in range(8)]
     assert threading.get_ident() not in _STAGE_THREADS
+
+
+class TestAdaptiveSequentialRun:
+    def test_cheap_work_runs_in_process(self) -> None:
+        from turboscan.execution.hyper_boost import HyperBoost
+
+        calls = []
+
+        def square(x):
+            calls.append(x)
+            return x * x
+
+        with patch.object(HyperBoost, "_init_thread_pool") as pool:
+            result = HyperBoost.run(square, range(10), quiet=True)
+        assert result == [x * x for x in range(10)]
+        assert calls == list(range(10))
+        pool.assert_not_called()
+
+    def test_expensive_work_still_goes_parallel(self) -> None:
+        from turboscan.execution.hyper_boost import HyperBoost
+
+        def slow(x):
+            return x + 1
+
+        with patch.object(HyperBoost, "SEQUENTIAL_BUDGET_S", 0.0), patch.object(
+            HyperBoost, "MIN_ITEM_COST_S", 0.0
+        ), patch.object(HyperBoost, "PROBE_TIME_S", 0.0), patch.object(
+            HyperBoost, "_parallel_pays_off", return_value=True
+        ), patch.object(
+            HyperBoost, "_init_thread_pool", side_effect=RuntimeError("pool")
+        ):
+            with pytest.raises(RuntimeError, match="pool"):
+                HyperBoost.run(slow, range(4), quiet=True)
+
+    def test_huge_closure_is_not_worth_shipping(self) -> None:
+        from turboscan.execution.hyper_boost import HyperBoost
+
+        data = [b"x" * (8 << 20)]
+
+        def uses_big_closure(i):
+            return len(data[0]) + i
+
+        assert not HyperBoost._parallel_pays_off(uses_big_closure, 1e-3, 64)
+
+    def test_nested_calls_during_probe_stay_in_process(self) -> None:
+        from turboscan.execution.hyper_boost import HyperBoost
+
+        def inner(x):
+            return x + 1
+
+        def outer(x):
+            return sum(HyperBoost.run(inner, range(x), quiet=True))
+
+        with patch.object(HyperBoost, "_parallel_pays_off") as gate:
+            assert HyperBoost.run(outer, [3, 4], quiet=True) == [6, 10]
+        gate.assert_not_called()

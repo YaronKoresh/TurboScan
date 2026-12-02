@@ -188,6 +188,7 @@ class HyperAutoParallelizer(ast.NodeTransformer):
         """
         self.loop_counter = 0
         self.task_counter = 0
+        self.skip_functions: Set[int] = set()
         self.process_safe_count = 0
         self.vectorized_count = 0
         self.scope_stack = []
@@ -1382,6 +1383,8 @@ class HyperAutoParallelizer(ast.NodeTransformer):
         return [assign_args, run_call, *unpack_stmts]
 
     def visit_FunctionDef(self, node):
+        if id(node) in self.skip_functions:
+            return node
         locals_map, args_map = self._analyze_local_scope(node)
         self.scope_stack.append((locals_map, args_map))
         self._scope_nodes.append(node)

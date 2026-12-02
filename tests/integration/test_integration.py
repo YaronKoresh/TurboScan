@@ -150,21 +150,16 @@ if __name__ == "__main__":
         str(mixed_script), audit_first=False, optimize=True
     )
 
-    with patch("turboscan.executor.executor.FAST_READER") as mock_reader:
-        mock_reader.read_file.return_value = mixed_script.read_text(
-            encoding="utf-8"
-        )
+    tree = ast.parse(mixed_script.read_text(encoding="utf-8"))
+    optimized_tree = executor_mixed._optimize_ast(tree)
 
-        tree = ast.parse(mock_reader.read_file.return_value)
-        optimized_tree = executor_mixed._optimize_ast(tree)
+    assert (
+        executor_mixed.stats["parallelized_loops"] > 0
+        or executor_mixed.stats["jit_functions"] > 0
+    )
 
-        assert (
-            executor_mixed.stats["parallelized_loops"] > 0
-            or executor_mixed.stats["jit_functions"] > 0
-        )
-
-        dump = ast.dump(optimized_tree)
-        assert "HyperBoost" in dump or "njit" in dump or "prange" in dump
+    dump = ast.dump(optimized_tree)
+    assert "HyperBoost" in dump or "njit" in dump or "prange" in dump
 
 
 def test_parallelizer_edge_cases() -> None:

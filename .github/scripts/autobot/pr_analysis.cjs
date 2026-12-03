@@ -29,6 +29,11 @@ const { AutobotLabelRegistry, sortLabels } = require("./labels/registry.cjs");
 const { describeReleaseImpact, resolveReleaseImpact } = require("./release_impact.cjs");
 const { VULNERABILITY_CLASS_TEXT_PATTERN } = require("./constants.cjs");
 const {
+  dependencyFileKind,
+  describeDependencyAdvisories
+} = require("./dependency_advisories.cjs");
+const { hasAffirmedVulnerabilityTerm } = require("./vulnerability_terms.cjs");
+const {
   ACCESSIBILITY_TEXT_PATTERN,
   AUTOMATION_TEXT_PATTERN,
   FEATURE_FLAG_TEXT_PATTERN,
@@ -631,9 +636,17 @@ function hasDependencyVersionMutation(patch) {
     && removedLines.some((line) => hasVersionSignal(line));
 }
 
+const URL_IN_TEXT_PATTERN = /https?:\/\/[^\s)\]>"'`]+/gi;
+const ADVISORY_ID_IN_URL_PATTERN = /\b(?:ghsa-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|cve-\d{4}-\d{4,})\b/gi;
+
+function advisoryIdsFromUrl(url) {
+  return ` ${(url.match(ADVISORY_ID_IN_URL_PATTERN) || []).join(" ")} `;
+}
+
 function ownDescriptionText(body) {
   return String(body || "")
     .replace(/<details\b[\s\S]*?<\/details>/gi, "\n")
+    .replace(URL_IN_TEXT_PATTERN, advisoryIdsFromUrl)
     .replace(/<blockquote\b[\s\S]*?<\/blockquote>/gi, "\n")
     .split(/\r?\n/)
     .filter((line) => !/^\s*>/.test(line))
@@ -650,11 +663,22 @@ function isToolingOnlyChange(filesWithContext) {
 }
 
 function hasVulnerabilityKeywordEvidence(text) {
-  return /\b(vulnerab\w*|advisory|cve-\d{4}-\d+|ghsa-[a-z0-9-]+|exploit(?:able)?|security advisory|security notification)\b/.test(text)
-    || VULNERABILITY_CLASS_TEXT_PATTERN.test(text);
+  return hasAffirmedVulnerabilityTerm(text);
 }
 
-function hasDependencyVulnerabilityRemediationEvidence({ normalizedPath, patch, rawPatch, securityContextText }) {
+function advisoryFindingsForPath(dependencyAdvisories, normalizedPath) {
+  return [...(dependencyAdvisories?.remediated || []), ...(dependencyAdvisories?.introduced || [])]
+    .filter((finding) => (finding.files || []).some((filename) => String(filename).toLowerCase() === normalizedPath));
+}
+
+function hasAdvisoryCheckFor(dependencyAdvisories, normalizedPath) {
+  return dependencyAdvisories?.status === "checked" && Boolean(dependencyFileKind(normalizedPath));
+}
+
+function hasDependencyVulnerabilityRemediationEvidence({ normalizedPath, patch, rawPatch, securityContextText, dependencyAdvisories }) {
+  if (hasAdvisoryCheckFor(dependencyAdvisories, normalizedPath)) {
+    return advisoryFindingsForPath(dependencyAdvisories, normalizedPath).length > 0;
+  }
   const patchWithDiffMarkers = String(rawPatch || patch || "").toLowerCase();
   const changedPatch = String(patch || changedPatchBodyText(patchWithDiffMarkers)).toLowerCase();
   if (!hasDependencySurfaceChange(normalizedPath, patchWithDiffMarkers)) {
@@ -2559,7 +2583,8 @@ function buildDeterministicEvidence(filesWithContext, context) {
       normalizedPath,
       patch,
       rawPatch,
-      securityContextText
+      securityContextText,
+      dependencyAdvisories: context.dependencyAdvisories
     }) && !dependencyVulnerabilityRemediationFiles.includes(file.filename)) {
       dependencyVulnerabilityRemediationFiles.push(file.filename);
     }
@@ -2940,15 +2965,21 @@ function analyzePullRequestSnapshotData(snapshot) {
         normalizedPath,
         patch,
         rawPatch,
-        securityContextText
+        securityContextText,
+        dependencyAdvisories: snapshot.dependencyAdvisories
       }));
   });
+  const advisoryFindingCount = (snapshot.dependencyAdvisories?.remediated || []).length
+    + (snapshot.dependencyAdvisories?.introduced || []).length;
   if (prSecurityIntent && hasDirectSecurityEvidence) {
     signalSet.add("security");
   }
 
   const technicalSignalSet = new Set(deriveTechnicalLabels(filesWithContext));
   if (hasDirectSecurityEvidence && hasVulnerabilityEvidence(securityContextText, true)) {
+    technicalSignalSet.add("vulnerability");
+  }
+  if (snapshot.dependencyAdvisories?.status === "checked" && advisoryFindingCount > 0) {
     technicalSignalSet.add("vulnerability");
   }
   if (hasDirectSecurityEvidence && hasComplianceEvidence(securityContextText, true)) {
@@ -3007,6 +3038,7 @@ function analyzePullRequestSnapshotData(snapshot) {
     capabilityExpansionSignal,
     hasBehavioralSurfaceChange,
     securityContextText,
+    dependencyAdvisories: snapshot.dependencyAdvisories,
     structuralPublicBreakingSignal,
     titleSignals,
     totalAdditions,
@@ -3794,9 +3826,18 @@ function analyzePullRequestSnapshotData(snapshot) {
     deterministic_label_scores_json: JSON.stringify(technicalLabelScores),
     deterministic_semver_json: JSON.stringify(semver),
     deterministic_semver_decision: String(semver.decision),
-    deterministic_summary: deterministicSummary,
+    deterministic_summary: appendAdvisorySummary(deterministicSummary, snapshot.dependencyAdvisories),
+    dependency_advisories_json: JSON.stringify(snapshot.dependencyAdvisories || { status: "none" }),
     evidence_chars: String(evidenceScaffold.length)
   };
+}
+
+function appendAdvisorySummary(summary, dependencyAdvisories) {
+  const lines = describeDependencyAdvisories(dependencyAdvisories);
+  if (lines.length === 0) {
+    return summary;
+  }
+  return `${summary}\n\nDependency advisories:\n${lines.map((line) => `- ${line}`).join("\n")}`;
 }
 
 function analyzePullRequestSnapshot(input = {}) {

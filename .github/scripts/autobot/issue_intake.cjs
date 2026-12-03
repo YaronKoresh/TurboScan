@@ -1,14 +1,13 @@
 const { scoreDeterministicEvidence } = require("./measurement/scorer.cjs");
 const { applyLabelWordBudget } = require("./measurement/label_selection.cjs");
 const { AutobotLabelRegistry } = require("./labels/registry.cjs");
-const { VULNERABILITY_CLASS_TEXT_PATTERN } = require("./constants.cjs");
+const { hasAffirmedVulnerabilityTerm } = require("./vulnerability_terms.cjs");
 
 const MAX_LABEL_WORDS = 2;
 const BUG_TITLE_PATTERN = /\b(bugs?|crash(?:es|ed|ing)?|errors?|fail(?:s|ed|ing|ures?)|broken|regressions?|freez(?:e|es|ing)|froze|hang(?:s|ing)?|stuck|unresponsive|(?:does ?n[o']?t|doesn't|not) work(?:ing)?|incorrect(?:ly)?|wrong)\b/;
 const NEGATED_BUG_PATTERN = /\b(?:not|isn'?t|is not|no|never)\s+(?:an?\s+)?(?:bugs?|regressions?|defects?)\b/;
 const TRACEBACK_PATTERN = /\btraceback \(most recent call last\)/;
 const CRASH_PATTERN = /\bcrash(?:es|ed|ing)?\b/;
-const VULNERABILITY_KEYWORD_PATTERN = /\b(vulnerab\w*|advisory|cve-\d{4}-\d+|ghsa-[a-z0-9-]+|exploit(?:able|s|ed)?|security advisory)\b/;
 const FEATURE_REQUEST_PATTERN = /\b(feature request|enhancement|please (?:add|support|allow|make|let|include|provide|implement|consider)|it would be (?:great|nice|useful|helpful|good|awesome)|(?:would|i'?d) (?:love|like) (?:to (?:have|see|be able)|a|an|the|support)|i wish|could you (?:add|support|make|allow)|can you (?:add|support|make|allow)|add support for|should be able to|is there a way to|it would help)\b/;
 const BEHAVIOR_REQUEST_FALLBACK_LABEL = "runtime";
 const SECURITY_REPORT_FALLBACK_LABEL = "vulnerability";
@@ -189,7 +188,7 @@ class AutobotIssueClassifier {
     if (/\b(?:authz|authorization)s?\b/.test(text)) {
       AutobotIssueClassifier.pushUnique(labels, "authz");
     }
-    if (VULNERABILITY_KEYWORD_PATTERN.test(text) || VULNERABILITY_CLASS_TEXT_PATTERN.test(text)) {
+    if (hasAffirmedVulnerabilityTerm(text)) {
       AutobotIssueClassifier.pushUnique(labels, "vulnerability");
     }
     if (/\b(compliance|soc ?2|pci(?:-dss)?|gdpr|hipaa|iso ?27001|nist|fedramp)\b/.test(text)
@@ -294,7 +293,7 @@ class AutobotIssueClassifier {
     const bugMention = BUG_TITLE_PATTERN.test(normalized.normalizedTitle) || TRACEBACK_PATTERN.test(normalized.normalizedBody);
     const bugSignal = bugTemplate || (bugMention && !NEGATED_BUG_PATTERN.test(normalized.normalizedTitle));
     const enhancementSignal = featureTemplate || FEATURE_REQUEST_PATTERN.test(normalized.text);
-    const securityReportSignal = VULNERABILITY_KEYWORD_PATTERN.test(normalized.text) || VULNERABILITY_CLASS_TEXT_PATTERN.test(normalized.text);
+    const securityReportSignal = hasAffirmedVulnerabilityTerm(normalized.text);
     const proposalSignal = /\b(proposal|rfc|request for comments|design proposal|roadmap|future work)\b/.test(normalized.normalizedTitle)
       || /\brequest for comments\b/.test(normalized.text);
     const improvementSignal = /\b(improvement|improve|streamline|simplify|quality of life|qol)\b/.test(normalized.normalizedTitle)

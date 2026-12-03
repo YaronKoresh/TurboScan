@@ -5,6 +5,10 @@ const {
 const { readJson, writeJson } = require("./utils.cjs");
 const { CHANGELOG_PATH_PATTERN } = require("./release_impact.cjs");
 const {
+  checkDependencyAdvisories,
+  dependencyFileKind
+} = require("./dependency_advisories.cjs");
+const {
   DEFAULT_THRESHOLD,
   MAX_TOTAL_CANDIDATES,
   TRUSTED_ASSOCIATIONS,
@@ -145,6 +149,42 @@ async function readHeadFileContent({ github, owner, repo, pullRequest, file }) {
   }
 }
 
+async function readBaseFileContent({ github, owner, repo, pullRequest, file }) {
+  const ref = pullRequest.base?.sha;
+  const path = file.previous_filename || file.filename;
+  if (!ref || !github.rest.repos?.getContent) {
+    return undefined;
+  }
+  try {
+    return decodeGitContent((await github.rest.repos.getContent({ owner, repo, path, ref }))?.data);
+  } catch (error) {
+    return undefined;
+  }
+}
+
+async function collectDependencyAdvisories({ github, owner, repo, pullRequest, files }) {
+  const dependencyFiles = files.filter((file) => dependencyFileKind(file.filename));
+  if (dependencyFiles.length === 0) {
+    return { status: "none", packagesChecked: 0, truncated: false, remediated: [], introduced: [] };
+  }
+  try {
+    const withContents = [];
+    for (const file of dependencyFiles) {
+      withContents.push({
+        filename: file.filename,
+        baseContent: file.status === "added" ? "" : await readBaseFileContent({ github, owner, repo, pullRequest, file }),
+        headContent: file.status === "removed" ? "" : await readHeadFileContent({ github, owner, repo, pullRequest, file })
+      });
+    }
+    if (withContents.some((file) => file.baseContent === undefined || file.headContent === undefined)) {
+      return { status: "unavailable", error: "dependency file contents could not be read" };
+    }
+    return await checkDependencyAdvisories({ github, files: withContents });
+  } catch (error) {
+    return { status: "unavailable", error: String(error?.message || error).slice(0, 200) };
+  }
+}
+
 async function collectPullRequestSnapshot({ github, owner, repo, pullRequest, snapshotFile }) {
   const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: pullRequest.number, per_page: 100 });
   const commits = await collectPullRequestCommits({ github, owner, repo, pullRequest });
@@ -157,6 +197,7 @@ async function collectPullRequestSnapshot({ github, owner, repo, pullRequest, sn
       }
     }
   }
+  const dependencyAdvisories = await collectDependencyAdvisories({ github, owner, repo, pullRequest, files });
   const totalAdditions = files.reduce((sum, file) => sum + file.additions, 0);
   const totalDeletions = files.reduce((sum, file) => sum + file.deletions, 0);
   const snapshot = {
@@ -167,6 +208,7 @@ async function collectPullRequestSnapshot({ github, owner, repo, pullRequest, sn
       headRef: String(pullRequest.head?.ref || "")
     },
     commits,
+    dependencyAdvisories,
     totals: {
       filesChanged: files.length,
       additions: totalAdditions,

@@ -1863,6 +1863,76 @@ test("PR analyzer tags dependency vulnerability remediations", () => {
   assert.ok(evidenceItems.some((item) => item.ruleId === "dependency-vulnerability-remediation"));
 });
 
+function dependabotBumpSnapshot(body) {
+  return {
+    pullRequest: {
+      number: 43,
+      title: "meta: bump glob from 14.0.6 to 15.0.0",
+      body,
+      headRef: "dependabot/npm_and_yarn/glob-15.0.0"
+    },
+    totals: {
+      filesChanged: 2,
+      additions: 4,
+      deletions: 4,
+      totalChanges: 8
+    },
+    files: [
+      {
+        filename: "package.json",
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+        patch: [
+          "  \"devDependencies\": {",
+          "-    \"glob\": \"14.0.6\",",
+          "+    \"glob\": \"15.0.0\",",
+          "  }"
+        ].join("\n"),
+        rawPatchAvailable: true
+      },
+      {
+        filename: "package-lock.json",
+        status: "modified",
+        additions: 3,
+        deletions: 3,
+        patch: [
+          "-      \"version\": \"14.0.6\",",
+          "+      \"version\": \"15.0.0\",",
+          "+      \"integrity\": \"sha512-bumped\""
+        ].join("\n"),
+        rawPatchAvailable: true
+      }
+    ]
+  };
+}
+
+test("PR analyzer ignores security words inside Dependabot badge links", () => {
+  const body = [
+    "Bumps [glob](https://github.com/isaacs/node-glob) from 14.0.6 to 15.0.0.",
+    "",
+    "[![Dependabot compatibility score](https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=glob&package-manager=npm_and_yarn&previous-version=14.0.6&new-version=15.0.0)](https://docs.github.com/en/github/managing-security-vulnerabilities/about-dependabot-security-updates#about-compatibility-scores)",
+    "",
+    "Dependabot will resolve any conflicts with this PR as long as you don't alter it yourself."
+  ].join("\n");
+
+  const result = analyzePullRequestSnapshotData(dependabotBumpSnapshot(body));
+  const deterministicLabels = JSON.parse(result.deterministic_labels_json);
+  const evidenceItems = JSON.parse(result.deterministic_evidence_json);
+
+  assert.equal(hasExpectedLabel(deterministicLabels, "vulnerability"), false, `labels: ${deterministicLabels.join(", ")}`);
+  assert.equal(evidenceItems.some((item) => item.ruleId === "dependency-vulnerability-remediation"), false);
+});
+
+test("PR analyzer still reads advisory ids from links in the description", () => {
+  const body = "Bumps glob to remediate https://github.com/advisories/GHSA-7xqf-2k4h-9w9r.";
+
+  const result = analyzePullRequestSnapshotData(dependabotBumpSnapshot(body));
+  const deterministicLabels = JSON.parse(result.deterministic_labels_json);
+
+  assert.ok(hasExpectedLabel(deterministicLabels, "vulnerability"), `labels: ${deterministicLabels.join(", ")}`);
+});
+
 test("PR analyzer tags CodeQL security alert reductions", () => {
   const snapshot = {
     pullRequest: {
